@@ -2,12 +2,11 @@ import type { Elements, RenderElement } from 'claude-code'
 
 import type { DashEvent, DashSnap, DashStats } from '../types'
 import {
-  KIND_COLOR,
-  KIND_LABEL,
   KIND_THEME,
   PALETTE,
   clip,
   fmtAgo,
+  fmtClock,
   fmtMs,
   fmtTok,
   fmtUsd,
@@ -30,11 +29,13 @@ export type Data = {
   now: number
   cols: number
   skillSource: string
+  timelineView: string
 }
 
 export type Acts = {
   setTab: (tab: string) => void
   setSkillSource: (source: string) => void
+  setTimelineView: (view: string) => void
   refresh: () => void
 }
 
@@ -122,16 +123,23 @@ export const Header = (ui: UI, d: Data, tab: string, isRefreshing: boolean, acts
   const { Box, Text, Button } = ui
   const s = d.snap
   const up = s ? d.now - s.startedAt : undefined
+  const cache = cacheText(d.events, d.now)
   return (
     <Box flexDirection="column">
       <Box flexDirection="row" gap={1} flexWrap="wrap">
         <Text weight="semibold">{s?.model ?? '—'}</Text>
         <Text dimColor size="footnote">
+          {s ? `з ${fmtClock(s.startedAt, d.now)}, ` : ''}
           {fmtMs(up)} · {fmtUsd(s?.costUsd)} ·{' '}
         </Text>
         <Text color={ctxColor(s?.ctx.percent)} size="footnote">
           контекст {s?.ctx.percent ?? '—'}%
         </Text>
+        {cache !== undefined && (
+          <Text color={cache === 'кеш скинуто' ? 'warning' : 'success'} size="footnote">
+            · {cache}
+          </Text>
+        )}
         <Text dimColor size="footnote">
           · оновлено {s ? fmtAgo(s.at, d.now) : 'ще ні'}
         </Text>
@@ -680,136 +688,244 @@ export const Context = (ui: UI, d: Data) => {
   )
 }
 
-// ── Timeline ────────────────────────────────────────────────────────────────
+// ── Prompt cache ────────────────────────────────────────────────────────────
 
-const LANES: { id: string; label: string; kinds: string[] }[] = [
-  { id: 'prompt', label: 'Промпти', kinds: ['prompt'] },
-  { id: 'turn', label: 'Ходи', kinds: ['turn'] },
-  { id: 'tool', label: 'Інструменти', kinds: ['tool', 'search'] },
-  { id: 'skill', label: 'Скіли', kinds: ['skill'] },
-  { id: 'mcp', label: 'MCP', kinds: ['mcp'] },
-  { id: 'agent', label: 'Агенти', kinds: ['agent'] },
-  { id: 'other', label: 'Сесія', kinds: ['session', 'compact'] },
-]
+/** How long the prompt cache lives after the last model request. */
+export const CACHE_TTL = 60 * 60 * 1000
 
-const timelineSvg = (events: DashEvent[], t0: number, t1: number) => {
-  const L = 84
-  const W = 640
-  const plot = W - L - 8
-  const laneH = 18
-  const span = Math.max(1000, t1 - t0)
-  const X = (t: number) => L + ((t - t0) / span) * plot
-  const parts: string[] = []
-  LANES.forEach((lane, i) => {
-    const y = i * laneH
-    parts.push(
-      `<line x1="${L}" x2="${W - 8}" y1="${y + laneH / 2}" y2="${y + laneH / 2}" stroke="#8883"/>`,
-      `<text x="0" y="${y + 13}" font-size="11" font-family="system-ui,sans-serif" fill="#8a8a8a">${lane.label}</text>`,
-    )
-  })
-  for (const e of events) {
-    const lane = LANES.findIndex(l => l.kinds.includes(e.kind))
-    if (lane === -1) continue
-    const y = lane * laneH
-    const color = e.isError ? '#e06c75' : KIND_COLOR[e.kind] ?? '#999'
-    if (e.ms !== undefined && e.ms > 0) {
-      const w = Math.max(3, X(e.at + e.ms) - X(e.at))
-      parts.push(
-        `<rect x="${X(e.at).toFixed(1)}" y="${y + 5}" width="${w.toFixed(1)}" height="${laneH - 10}" rx="2" fill="${color}" fill-opacity="${e.isSub ? 0.5 : 0.85}"/>`,
-      )
-    } else {
-      parts.push(`<circle cx="${X(e.at).toFixed(1)}" cy="${y + laneH / 2}" r="3" fill="${color}"/>`)
-    }
-  }
-  const axisY = LANES.length * laneH + 2
-  for (let k = 0; k <= 4; k++) {
-    const t = t0 + (span * k) / 4
-    parts.push(
-      `<text x="${X(t).toFixed(1)}" y="${axisY + 11}" font-size="10" text-anchor="${k === 0 ? 'start' : k === 4 ? 'end' : 'middle'}" font-family="system-ui,sans-serif" fill="#8a8a8a">+${fmtMs(t - t0)}</text>`,
-    )
-  }
-  const H = axisY + 16
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${parts.join('')}</svg>`
+/** When the main loop last finished a model turn, or undefined before any. */
+const lastTurnEnd = (events: DashEvent[]): number | undefined => {
+  let end: number | undefined
+  for (const e of events) if (e.kind === 'turn' && !e.isSub) end = Math.max(end ?? 0, e.at + (e.ms ?? 0))
+  return end
 }
 
-/** A one-row strip per lane, for surfaces without Svg. */
-const textLanes = (ui: UI, events: DashEvent[], t0: number, t1: number, width: number) => {
-  const { Box, Text } = ui
-  const span = Math.max(1000, t1 - t0)
-  return LANES.map(lane => {
-    const cells = Array.from({ length: width }, () => '─')
-    let hits = 0
-    for (const e of events) {
-      if (!lane.kinds.includes(e.kind)) continue
-      const c = Math.min(width - 1, Math.floor(((e.at - t0) / span) * width))
-      cells[c] = e.isError ? '✗' : '●'
-      hits += 1
+/** `кеш ще 37 хв`, `кеш скинуто`, or undefined before the first turn. */
+export const cacheText = (events: DashEvent[], now: number): string | undefined => {
+  const end = lastTurnEnd(events)
+  if (end === undefined) return undefined
+  const left = end + CACHE_TTL - now
+  return left > 0 ? `кеш ще ${Math.ceil(left / 60_000)} хв` : 'кеш скинуто'
+}
+
+// ── Timeline: one entry per request ─────────────────────────────────────────
+
+type Req = {
+  at: number
+  text: string
+  end?: number
+  gap?: number
+  items: DashEvent[]
+  errors: number
+  tokens: number
+}
+
+/** A prompt's first line, its pasted blocks shown as 📋. */
+const promptText = (label: string): string =>
+  label
+    .replace(/<pasted_content[^>]*>?\s*/g, '📋 ')
+    .replace(/<\/pasted_content>?/g, '')
+    .trim()
+
+/**
+ * The events cut at each prompt; what came before the first one is left out.
+ * Work that starts over an hour after the request's last activity belongs to
+ * a prompt the mod did not see (it was not loaded), so it opens an entry of
+ * its own rather than stretching the old one.
+ */
+const requests = (events: DashEvent[]): Req[] => {
+  const out: Req[] = []
+  let cur: Req | undefined
+  let last = 0
+  const open = (at: number, text: string) => {
+    const prev = out[out.length - 1]
+    cur = { at, text, items: [], errors: 0, tokens: 0 }
+    if (prev !== undefined) cur.gap = at - Math.max(prev.end ?? prev.at, last)
+    out.push(cur)
+    last = at
+  }
+  for (const e of [...events].sort((a, b) => a.at - b.at)) {
+    if (e.kind === 'prompt') {
+      open(e.at, promptText(e.label))
+      continue
     }
+    if (cur === undefined) continue
+    if (e.kind !== 'session' && e.at - last > CACHE_TTL) open(e.at, '(запит не записано)')
+    const r = cur as Req
+    if (e.isError) r.errors += 1
+    if (e.kind === 'turn' && !e.isSub) {
+      r.end = Math.max(r.end ?? 0, e.at + (e.ms ?? 0))
+      r.tokens += e.tokens ?? 0
+    } else if (e.kind !== 'turn') {
+      r.items.push(e)
+    }
+    last = Math.max(last, e.at + (e.ms ?? 0))
+  }
+  return out
+}
+
+/** `45 с`, `3 хв`, `2 год`: one unit, so the column stays narrow. */
+const fmtShort = (ms: number): string =>
+  ms < 1000 ? '<1 с' : ms < 60_000 ? `${Math.round(ms / 1000)} с` : ms < 3_600_000 ? `${Math.round(ms / 60_000)} хв` : `${Math.round(ms / 3_600_000)} год`
+
+/** Green under a minute, yellow under ten, orange past that. */
+const durColor = (ms: number): string => (ms < 60_000 ? 'success' : ms < 600_000 ? 'warning' : 'claude')
+
+/** `Bash ×6 · Read ×3 · скіл X · агент Y` */
+const summary = (r: Req): string => {
+  const tools = new Map<string, number>()
+  const extra: string[] = []
+  for (const e of r.items) {
+    if (e.kind === 'skill') extra.push(`скіл ${e.label}`)
+    else if (e.kind === 'agent') extra.push(`агент ${e.label.split(':')[0]}`)
+    else if (e.kind === 'compact') extra.push('стиснення')
+    else if (e.kind === 'tool' && e.label === 'Skill') continue // its skill is named on its own
+    else if (e.kind === 'tool' || e.kind === 'mcp' || e.kind === 'search') {
+      const name = e.kind === 'mcp' ? (e.label.split(' › ')[0] ?? e.label) : e.label
+      tools.set(name, (tools.get(name) ?? 0) + 1)
+    }
+  }
+  const t = [...tools.entries()].sort((a, b) => b[1] - a[1]).map(([n, k]) => (k > 1 ? `${n} ×${k}` : n))
+  return [...t, ...extra].join(' · ') || 'без інструментів'
+}
+
+const Journal = (ui: UI, d: Data, reqs: Req[]) => {
+  const { Box, Text } = ui
+  const shown = reqs.slice(-25)
+  // The clock column is as wide as its widest time: `08:44`, or `25.11 17:17`.
+  const clockW = Math.max(5, ...shown.map(r => fmtClock(r.at, d.now).length))
+  return Section(ui, 'Журнал запитів', shown.length === 0 ? 'ще не було запитів' : 'новіші внизу · тривалість: зелена до хвилини, жовта до 10 хв', shown.map((r, i) => {
+    const reset = r.gap !== undefined && r.gap > CACHE_TTL
+    const ms = r.end !== undefined ? r.end - r.at : undefined
+    const isLast = i === shown.length - 1
     return (
-      <Box key={`lane-${lane.id}`} flexDirection="row" gap={1}>
-        <Box width={12}>
-          <Text dimColor size="footnote">
-            {lane.label}
+      <Box key={`req-${r.at}`} flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+        <Box flexDirection="row" gap={1}>
+          <Box width={clockW} flexShrink={0}>
+            <Text dimColor tabular wrap="truncate-end">
+              {fmtClock(r.at, d.now)}
+            </Text>
+          </Box>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text wrap="truncate-end">{r.text}</Text>
+          </Box>
+          <Box width={6} flexShrink={0} justifyContent="flex-end">
+            <Text color={ms !== undefined ? durColor(ms) : 'inactive'} size="footnote" tabular wrap="truncate-end">
+              {ms !== undefined ? fmtShort(ms) : isLast ? '…' : '—'}
+            </Text>
+          </Box>
+        </Box>
+        <Box paddingLeft={clockW + 1}>
+          <Text dimColor size="footnote" wrap="truncate-end">
+            {summary(r)}
           </Text>
         </Box>
-        <Text color={hits > 0 ? KIND_THEME[lane.kinds[0] ?? 'tool'] : 'inactive'} mono>
-          {cells.join('')}
-        </Text>
+        {(r.errors > 0 || reset || r.tokens > 0) && (
+          <Box paddingLeft={clockW + 1} flexDirection="row" gap={1}>
+            {reset && (
+              <Text color="warning" size="footnote">
+                ⟳ кеш скинуто: пауза {fmtMs(r.gap)}
+              </Text>
+            )}
+            {r.errors > 0 && (
+              <Text color="error" size="footnote">
+                ✗ помилок {r.errors}
+              </Text>
+            )}
+            {r.tokens > 0 && (
+              <Text dimColor size="footnote">
+                вихід {fmtTok(r.tokens)} токенів
+              </Text>
+            )}
+          </Box>
+        )}
       </Box>
     )
-  })
+  }))
 }
 
-export const Timeline = (ui: UI, d: Data) => {
-  const { Box, Text, Svg } = ui
-  const st = d.stats
-  const ev = d.events
-  const t0 = ev[0]?.at ?? st.loadedAt
-  const t1 = Math.max(d.now, ...ev.map(e => e.at + (e.ms ?? 0)))
-  const counts = new Map<string, number>()
-  for (const e of ev) counts.set(e.kind, (counts.get(e.kind) ?? 0) + 1)
-  const recent = ev.slice(-60).reverse()
+// ── Timeline: the last request as a waterfall ───────────────────────────────
+
+const Waterfall = (ui: UI, d: Data, reqs: Req[]) => {
+  const { Box, Text } = ui
+  const r = reqs[reqs.length - 1]
+  if (r === undefined) return Section(ui, 'Останній запит', 'ще не було запитів', [])
+  const end = r.end ?? d.now
+  const span = Math.max(1000, end - r.at)
+  const W = Math.max(10, Math.min(60, d.cols - 30))
+  const rows = r.items.filter(e => e.kind !== 'compact' && e.kind !== 'session').slice(-25)
+  const toolMs = rows.filter(e => !e.isSub && e.kind !== 'agent').reduce((n, e) => n + (e.ms ?? 0), 0)
 
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row" gap={2} marginTop={1} flexWrap="wrap">
-        {[...counts.entries()].map(([k, n]) => (
-          <Text key={`cnt-${k}`}>
-            <Text color={KIND_THEME[k]}>●</Text>
-            <Text dimColor size="footnote">
-              {' '}
-              {KIND_LABEL[k] ?? k} {n}
-            </Text>
-          </Text>
-        ))}
-      </Box>
-      {Section(ui, 'Шкала часу', `за ${fmtMs(t1 - t0)}`, (
-        Svg !== undefined ? (
-          <Svg source={timelineSvg(ev, t0, t1)} alt={`Шкала подій: ${ev.length} подій за ${fmtMs(t1 - t0)}`} />
-        ) : (
-          <Box flexDirection="column">{textLanes(ui, ev, t0, t1, Math.max(10, Math.min(70, d.cols - 16)))}</Box>
-        )
+      {Section(ui, 'Останній запит', `${fmtClock(r.at, d.now)} · ${r.end !== undefined ? fmtMs(span) : `триває ${fmtMs(span)}`}`, (
+        <Text wrap="truncate-end">{r.text}</Text>
       ))}
-      {st.backfilled > 0 && Dim(ui, `ще ${st.backfilled} викликів були до підключення мода — без часу, тож на шкалі їх немає`)}
-      {Section(ui, 'Останні події', recent.length === 0 ? 'ще нічого' : 'новіші вгорі', recent.map((e, i) => (
-        <Box key={keyOf('ev', e.id, i)} flexDirection="row" gap={1}>
-          <Box width={8}>
-            <Text dimColor size="footnote" tabular>
-              +{fmtMs(e.at - t0)}
-            </Text>
-          </Box>
-          <Text color={e.isError ? 'error' : KIND_THEME[e.kind]}>●</Text>
-          <Box flexGrow={1} flexShrink={1}>
-            <Text wrap="truncate-end" dimColor={e.isSub}>
-              {e.isSub ? '↳ ' : ''}
-              {e.label}
-            </Text>
-          </Box>
-          <Text dimColor size="footnote">
-            {e.ms !== undefined ? fmtMs(e.ms) : ''}
-          </Text>
-        </Box>
-      )))}
+      <Box flexDirection="column" marginTop={1}>
+        {rows.length === 0 && Dim(ui, 'інструменти не викликались')}
+        {rows.map((e, i) => {
+          const from = Math.min(W - 1, Math.floor(((e.at - r.at) / span) * W))
+          const len = e.ms === undefined ? 1 : Math.max(1, Math.min(W - from, Math.round((e.ms / span) * W)))
+          const color = e.isError ? 'error' : KIND_THEME[e.kind] ?? 'claude'
+          return (
+            <Box key={keyOf('wf', e.id, i)} flexDirection="row" gap={1}>
+              <Box width={14}>
+                <Text wrap="truncate-end" dimColor={e.isSub}>
+                  {e.isSub ? '↳ ' : ''}
+                  {e.kind === 'mcp' ? (e.label.split(' › ')[1] ?? e.label) : e.label}
+                </Text>
+              </Box>
+              <Text mono>
+                <Text dimColor>{'─'.repeat(from)}</Text>
+                <Text color={color}>{e.ms === undefined ? '●' : '█'.repeat(len)}</Text>
+                <Text dimColor>{'─'.repeat(Math.max(0, W - from - len))}</Text>
+              </Text>
+              <Box width={8} justifyContent="flex-end">
+                <Text dimColor size="footnote" tabular>
+                  {e.ms !== undefined ? fmtMs(e.ms) : ''}
+                </Text>
+              </Box>
+            </Box>
+          )
+        })}
+      </Box>
+      {rows.length > 0 &&
+        Dim(ui, `інструменти ${fmtMs(toolMs)} · модель та інше ~${fmtMs(Math.max(0, span - toolMs))}${r.errors > 0 ? ` · помилок ${r.errors}` : ''}`)}
+    </Box>
+  )
+}
+
+export const Timeline = (ui: UI, d: Data, acts: Acts) => {
+  const { Box, Button, Text } = ui
+  const reqs = requests(d.events)
+  const cache = cacheText(d.events, d.now)
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row" gap={2} marginTop={1} flexWrap="wrap">
+        {/* Second-level tabs: no button frame, ‹ › around the name, so they do not read as the tabs above. */}
+        {(
+          [
+            ['journal', 'Журнал'],
+            ['last', 'Останній запит'],
+          ] as const
+        ).map(([id, label]) => {
+          const isOn = (d.timelineView === 'last' ? 'last' : 'journal') === id
+          return (
+            <Button key={`tlv-${id}`} plain onPress={() => acts.setTimelineView(id)}>
+              {isOn ? (
+                <Text color="claude" weight="semibold">
+                  ‹ {label} ›
+                </Text>
+              ) : (
+                <Text dimColor>‹ {label} ›</Text>
+              )}
+            </Button>
+          )
+        })}
+        {cache !== undefined && Dim(ui, 'кеш живе годину після останнього запиту')}
+      </Box>
+      {d.timelineView === 'last' ? Waterfall(ui, d, reqs) : Journal(ui, d, reqs)}
+      {d.stats.backfilled > 0 && Dim(ui, `${d.stats.backfilled} викликів були до підключення мода — у журналі їх немає`)}
     </Box>
   )
 }

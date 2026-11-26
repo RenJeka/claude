@@ -4,16 +4,17 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { DashEvent, DashKind, DashStats } from '../types'
 import { backfill, collect, emptyStats } from './collect'
 import { clip, fmtUsd, mcpServerOf, mcpToolOf } from './format'
-import { Agents, Context, Header, Mcp, Overview, Plugins, Skills, Timeline } from './views'
+import { Agents, Context, Header, Mcp, Overview, Plugins, Skills, Timeline, cacheText } from './views'
 import type { Acts, Data, UI } from './views'
 
 const PANE = 'session-dash'
-const MAX_EVENTS = 600
+const MAX_EVENTS = 1500
 
 // Change a tag when that value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const tab = atom({ plugin: 'session-dash', key: 'tab' } as const, 'overview')
 const skillSource = atom({ plugin: 'session-dash', key: 'skillSource' } as const, 'all')
+const timelineView = atom({ plugin: 'session-dash', key: 'timelineView' } as const, 'journal')
 const tick = atom({ plugin: 'session-dash', key: 'tick' } as const, 0)
 const isRefreshing = atom({ plugin: 'session-dash', key: 'isRefreshing' } as const, false)
 const events = atom({ plugin: 'session-dash', key: 'events' } as const, [], { shape: 'events-1' })
@@ -48,6 +49,12 @@ const later = ($: EngineInterface, fn: () => Promise<unknown>) => {
   $.clock.after(30, () => {
     void fn().catch(err => $.ui.log(`session-dash: ${err instanceof Error ? err.message : String(err)}`, { to: 'debug' }))
   })
+}
+
+/** On the timeline the newest is at the bottom, as in the chat: follow it. */
+const followTimeline = async ($: EngineInterface) => {
+  if ((await read($, tab)) !== 'timeline') return
+  later($, () => $.ui.scroll({ in: PANE, to: 'end' }))
 }
 
 const kindOf = (tool: string): DashKind =>
@@ -88,6 +95,17 @@ export const register: Register = on => {
     return result
   })
 
+  // A session started in the terminal and then opened in the desktop app (or
+  // on a phone) raises no new session.start: open the pane for that surface.
+  on('session.attach', async ($, e, next) => {
+    const result = await next(e)
+    if (e.surface === 'desktop' || e.surface === 'vscode') {
+      void $.ui.open({ id: PANE, title: 'Сесія' })
+      later($, () => refresh($))
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
   on('command.run', { command: 'dash' }, async $ => {
     await $.ui.open({ id: PANE, title: 'Сесія' })
     later($, () => refresh($))
@@ -100,6 +118,7 @@ export const register: Register = on => {
       const label = e.command !== undefined ? `/${e.command.name} ${e.command.args}`.trim() : e.text
       await update($, stats, s => ({ ...s, prompts: s.prompts + 1 }))
       await push($, { at, kind: 'prompt', label: clip(label, 90), detail: clip(e.text, 300) })
+      await followTimeline($)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -223,8 +242,10 @@ export const register: Register = on => {
           detail: u ? `вихід ${u.output_tokens} · вхід ${u.input_tokens} · кеш ${u.cache_read_input_tokens} · ${u.model}` : undefined,
           ms: e.durationMs,
           isError: e.isAborted,
+          tokens: u?.output_tokens,
         })
         later($, () => refresh($))
+        await followTimeline($)
       }
     } catch {
       // As above.
@@ -250,10 +271,13 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const [st, s] = await Promise.all([read($, stats), read($, snap)])
+    await read($, tick)
+    const [st, s, list, now] = await Promise.all([read($, stats), read($, snap), read($, events), $.clock.now()])
     const calls = Object.values(st.tools).reduce((n, t) => n + t.n, 0)
+    const cache = cacheText(list, now)
     const parts = [
       s?.ctx.percent !== undefined ? `контекст ${Math.round(s.ctx.percent)}%` : undefined,
+      cache,
       s?.costUsd !== undefined ? fmtUsd(s.costUsd) : undefined,
       `інструментів ${calls}`,
       `скілів ${Object.keys(st.skills).length}`,
@@ -288,19 +312,29 @@ export const register: Register = on => {
       Svg: 'Svg' in table ? table.Svg : undefined,
     }
     await read($, tick)
-    const [current, source, busy, list, st, s, now] = await Promise.all([
+    const [current, source, view, busy, list, st, s, now] = await Promise.all([
       read($, tab),
       read($, skillSource),
+      read($, timelineView),
       read($, isRefreshing),
       read($, events),
       read($, stats),
       read($, snap),
       $.clock.now(),
     ])
-    const d: Data = { snap: s, stats: st, events: list, now, cols: e.props.bodyColumns, skillSource: source }
+    const d: Data = {
+      snap: s,
+      stats: st,
+      events: list,
+      now,
+      cols: e.props.bodyColumns,
+      skillSource: source,
+      timelineView: view,
+    }
     const acts: Acts = {
-      setTab: id => void update($, tab, () => id),
+      setTab: id => void update($, tab, () => id).then(() => followTimeline($)),
       setSkillSource: src => void update($, skillSource, () => src),
+      setTimelineView: v => void update($, timelineView, () => v).then(() => followTimeline($)),
       refresh: () => void refresh($),
     }
     const { Box, Text } = ui
@@ -319,7 +353,7 @@ export const register: Register = on => {
                 : current === 'context'
                   ? Context(ui, d)
                   : current === 'timeline'
-                    ? Timeline(ui, d)
+                    ? Timeline(ui, d, acts)
                     : Overview(ui, d)
     } catch (err) {
       body = (

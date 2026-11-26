@@ -24,7 +24,17 @@ export const fmtAgo = (at: number, now: number): string => {
   return `${fmtMs(d)} тому`
 }
 
-export const fmtUsd = (usd: number | undefined): string =>
+const two = (n: number) => String(n).padStart(2, '0')
+
+/** Local clock time, `14:02`; with the date, `25.11 14:02`, when not today. */
+export const fmtClock = (at: number, now: number): string => {
+  const t = new Date(at)
+  const n = new Date(now)
+  const hm = `${two(t.getHours())}:${two(t.getMinutes())}`
+  return t.toDateString() === n.toDateString() ? hm : `${two(t.getDate())}.${two(t.getMonth() + 1)} ${hm}`
+}
+
+export const fmtUsd =(usd: number | undefined): string =>
   usd === undefined ? '—' : usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`
 
 export const pct = (part: number, whole: number): number =>
