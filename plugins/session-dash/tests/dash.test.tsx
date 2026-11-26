@@ -187,3 +187,88 @@ test('a pasted block reads as 📋 and a skill is named once', async ($, on) => 
   expect((await ui.find({ type: 'Text', text: /скіл session-start/ }))?.text).toBe('скіл session-start')
   await ui.unmount()
 })
+
+test('a pane the app does not place says why, once', async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'unasked below 144 columns: 96 now' } }))
+  on('ui.toast', (_, e) => {
+    toasts.push(String((e as { text?: unknown }).text ?? e))
+    return { value: undefined }
+  })
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
+
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  await clock.advance(50)
+  expect(toasts.length).toBe(1)
+  expect(toasts[0]).toMatch(/96 now.*\/dash/)
+})
+
+test('in the app the hint line and each reply carry the 📊 button; the terminal does not', async ($, on) => {
+  mock.clock(on)
+  const opened: string[] = []
+  on('ui.panes', () => ({ value: [] }))
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+
+  const reply = { text: 'Готово', isFirstOfReply: true }
+  const app = await $.ui.mount({ plugin: 'session-dash', component: 'AssistantMessage', surface: 'desktop', props: reply })
+  expect((await app.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+  await app.press({ key: 'dash-reply' })
+  expect(opened).toEqual(['session-dash'])
+  await app.unmount()
+
+  const hint = await $.ui.mount({
+    plugin: 'session-dash',
+    component: 'PromptHint',
+    surface: 'desktop',
+    props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
+  })
+  await hint.press({ key: 'dash-hint' })
+  expect(opened).toEqual(['session-dash', 'session-dash'])
+  await hint.unmount()
+
+  const term = await $.ui.mount({ plugin: 'session-dash', component: 'AssistantMessage', surface: 'terminal', props: reply })
+  expect(await term.find({ type: 'Button' })).toBeUndefined()
+  await term.unmount()
+})
+
+test('/dash текст answers in text; /dash where no pane is placed falls back to it', async ($, on) => {
+  const clock = mock.clock(on)
+  let placed = true
+  on('command.register', () => ({ value: { command: 'dash' } }))
+  on('ui.open', () => ({ value: placed ? { isPlaced: true } : { isPlaced: false, reason: 'no-surface: nothing draws' } }))
+  on('ui.scroll', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.messages', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'Перевір логи', wait: false, origin: { kind: 'composer' } })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: 'pwd' })
+  await clock.advance(2000)
+  await $.turn.complete({ answer: 'Готово', durationMs: 2000, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(100)
+
+  const asText = await $.command.run({ command: 'dash', args: 'текст' })
+  expect(asText.text).toMatch(/📊 Сесія/)
+  expect(asText.text).toMatch(/кеш ще 60 хв/)
+  expect(asText.text).toMatch(/найчастіші: Bash ×2/)
+  expect(asText.text).toMatch(/- \d\d:\d\d · 2 с · Перевір логи — Bash ×2/)
+
+  expect((await $.command.run({ command: 'dash' })).text).toBe('Дашборд сесії відкрито.')
+
+  placed = false
+  const fallback = await $.command.run({ command: 'dash' })
+  expect(fallback.text).toMatch(/Панель тут не відкрилась \(no-surface/)
+  expect(fallback.text).toMatch(/Останні запити/)
+})

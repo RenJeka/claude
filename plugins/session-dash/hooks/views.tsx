@@ -30,6 +30,8 @@ export type Data = {
   cols: number
   skillSource: string
   timelineView: string
+  /** Where the pane is drawn: `terminal`, `desktop`, `vscode` or `mobile`. */
+  surface: string
 }
 
 export type Acts = {
@@ -895,37 +897,97 @@ const Waterfall = (ui: UI, d: Data, reqs: Req[]) => {
   )
 }
 
+const SUBTABS = [
+  ['journal', 'Журнал'],
+  ['last', 'Останній запит'],
+] as const
+
+const viewOf = (d: Data) => (d.timelineView === 'last' ? 'last' : 'journal')
+
 export const Timeline = (ui: UI, d: Data, acts: Acts) => {
   const { Box, Button, Text } = ui
   const reqs = requests(d.events)
   const cache = cacheText(d.events, d.now)
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row" gap={2} marginTop={1} flexWrap="wrap">
-        {/* Second-level tabs: no button frame, ‹ › around the name, so they do not read as the tabs above. */}
-        {(
-          [
-            ['journal', 'Журнал'],
-            ['last', 'Останній запит'],
-          ] as const
-        ).map(([id, label]) => {
-          const isOn = (d.timelineView === 'last' ? 'last' : 'journal') === id
-          return (
-            <Button key={`tlv-${id}`} plain onPress={() => acts.setTimelineView(id)}>
-              {isOn ? (
-                <Text color="claude" weight="semibold">
-                  ‹ {label} ›
-                </Text>
-              ) : (
-                <Text dimColor>‹ {label} ›</Text>
-              )}
-            </Button>
-          )
-        })}
+      <Box flexDirection="row" gap={2} marginTop={1} flexWrap="wrap" alignItems="center">
+        {/*
+          Second-level tabs, so they do not read as the tabs above. The terminal
+          draws them unframed in ‹ ›; the app, where every Button is a native
+          one, groups them in a rounded frame like a segmented control.
+        */}
+        {d.surface === 'terminal' ? (
+          <Box flexDirection="row" gap={2}>
+            {SUBTABS.map(([id, label]) => (
+              <Button key={`tlv-${id}`} plain onPress={() => acts.setTimelineView(id)}>
+                {viewOf(d) === id ? (
+                  <Text color="claude" weight="semibold">
+                    ‹ {label} ›
+                  </Text>
+                ) : (
+                  <Text dimColor>‹ {label} ›</Text>
+                )}
+              </Button>
+            ))}
+          </Box>
+        ) : (
+          <Box flexDirection="row" gap={1} borderStyle="round" borderColor="inactive" paddingX={1}>
+            {SUBTABS.map(([id, label]) => (
+              <Button
+                key={`tlv-${id}`}
+                label={label}
+                variant={viewOf(d) === id ? 'primary' : 'secondary'}
+                dimColor={viewOf(d) === id ? undefined : true}
+                onPress={() => acts.setTimelineView(id)}
+              />
+            ))}
+          </Box>
+        )}
         {cache !== undefined && Dim(ui, 'кеш живе годину після останнього запиту')}
       </Box>
       {d.timelineView === 'last' ? Waterfall(ui, d, reqs) : Journal(ui, d, reqs)}
       {d.stats.backfilled > 0 && Dim(ui, `${d.stats.backfilled} викликів були до підключення мода — у журналі їх немає`)}
     </Box>
   )
+}
+
+// ── The same, as text: /dash where no pane is drawn ─────────────────────────
+
+/**
+ * The session in a few lines of plain text: the header, the counts, the most
+ * used tools and the last requests, oldest first. For a client that shows the
+ * transcript but draws no mod (the app over Remote Control).
+ */
+export const textReport = (d: Pick<Data, 'snap' | 'stats' | 'events' | 'now'>): string => {
+  const s = d.snap
+  const st = d.stats
+  const calls = Object.values(st.tools).reduce((n, t) => n + t.n, 0)
+  const errors = Object.values(st.tools).reduce((n, t) => n + t.errors, 0)
+  const cache = cacheText(d.events, d.now)
+  const top = Object.entries(st.tools)
+    .sort((a, b) => b[1].n - a[1].n)
+    .slice(0, 6)
+    .map(([name, t]) => `${name} ×${t.n}`)
+  const head = [
+    `📊 Сесія · ${s?.model ?? '—'}`,
+    s ? `з ${fmtClock(s.startedAt, d.now)}, ${fmtMs(d.now - s.startedAt)}` : undefined,
+    s?.costUsd !== undefined ? fmtUsd(s.costUsd) : undefined,
+  ].filter(Boolean)
+  const lines = [
+    head.join(' · '),
+    [`контекст ${s?.ctx.percent ?? '—'}%`, cache].filter(Boolean).join(' · '),
+    `інструментів ${calls}${errors > 0 ? ` (помилок ${errors})` : ''} · скілів ${Object.keys(st.skills).length} · MCP ${Object.keys(st.mcp).length} · агентів ${st.agents.length}`,
+  ]
+  if (top.length > 0) lines.push(`найчастіші: ${top.join(' · ')}`)
+  const reqs = requests(d.events).slice(-8)
+  if (reqs.length > 0) {
+    lines.push('', 'Останні запити (новіші внизу):')
+    reqs.forEach((r, i) => {
+      const dur = r.end !== undefined ? fmtShort(r.end - r.at) : i === reqs.length - 1 ? 'триває' : '—'
+      const reset = r.gap !== undefined && r.gap > CACHE_TTL ? '⟳ ' : ''
+      lines.push(`- ${reset}${fmtClock(r.at, d.now)} · ${dur} · ${clip(r.text, 60)} — ${clip(summary(r), 80)}`)
+    })
+    if (reqs.some(r => r.gap !== undefined && r.gap > CACHE_TTL)) lines.push('⟳ — кеш скинуто перед запитом (пауза понад годину)')
+  }
+  return lines.join('\n')
 }
