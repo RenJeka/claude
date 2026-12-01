@@ -16,6 +16,11 @@
       "name": "code-modules-refactor",
       "source": "./plugins/code-modules-refactor",
       "description": "Рефакторинг до «дещо універсальних» модулів за Остерхаутом: аудит, план і виконання порціями (TypeScript, Python/Frappe)"
+    },
+    {
+      "name": "code-tests-audit",
+      "source": "./plugins/code-tests-audit",
+      "description": "Аудит тестів на крихкість і повільність: план переробки і виконання порціями за правилами стабільних тестів (будь-яка мова)"
     }
   ]
 }

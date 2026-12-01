@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: execute-approved-plan
+expected_outcome: |
+  Порції 0 і 1 виконано: є фабрика make_listing, тести не залежать від реального часу,
+  повне порівняння замінено частковим, внутрішні моки прибрано, тексти через ERRORS,
+  таблиця випадків у test_ai_parse, тести приватних помічників замінено тестами search_listings.
+  Код у app/ не змінено, усі тести проходять, PLAN.md відмічено.
+context:
+  scaffold_script: place-files.sh
