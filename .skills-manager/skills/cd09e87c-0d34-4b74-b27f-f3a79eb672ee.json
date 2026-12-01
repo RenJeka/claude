@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "cd09e87c-0d34-4b74-b27f-f3a79eb672ee",
+  "path": "batch-grill-me",
+  "path_key": "batch-grill-me",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

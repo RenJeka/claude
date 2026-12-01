@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "b9a0fd0f-30a4-40e2-9a35-b1259de1179e",
+  "path": "request-refactor-plan",
+  "path_key": "request-refactor-plan",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

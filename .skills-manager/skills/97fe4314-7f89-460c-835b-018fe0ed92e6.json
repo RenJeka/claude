@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "97fe4314-7f89-460c-835b-018fe0ed92e6",
+  "path": "day-review",
+  "path_key": "day-review",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

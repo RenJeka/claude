@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "890830ae-c1b1-4e43-b8ed-88356e325ec2",
+  "path": "spec-driven-development",
+  "path_key": "spec-driven-development",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

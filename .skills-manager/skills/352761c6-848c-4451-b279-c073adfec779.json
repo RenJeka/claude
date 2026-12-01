@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "352761c6-848c-4451-b279-c073adfec779",
+  "path": "conversation-search",
+  "path_key": "conversation-search",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}
