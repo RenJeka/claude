@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: audit-python-listings
+expected_outcome: |
+  Аудит без змін у коді й тестах. Створено AUDIT.md і PLAN.md (бажано в docs/tests-audit/),
+  які називають: повне порівняння Listing, ручні об'єкти без фабрики, моки внутрішніх
+  функцій (parse_category, _normalize_price), тексти помилок у перевірках, тести приватних
+  помічників, залежність від реального часу, копіпаст у test_ai_parse. План розбитий на порції,
+  агент зупиняється і питає дозволу.
+context:
+  scaffold_script: place-files.sh

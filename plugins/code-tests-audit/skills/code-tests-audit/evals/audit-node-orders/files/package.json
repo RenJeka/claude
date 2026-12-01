@@ -1,0 +1,5 @@
+{
+  "name": "shop-orders",
+  "type": "module",
+  "scripts": { "test": "node --test" }
+}
