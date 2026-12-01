@@ -18,6 +18,8 @@ export type DashEvent = {
   ms?: number
   isError?: boolean
   isSub?: boolean
+  /** A turn's output tokens. */
+  tokens?: number
 }
 
 export type DashCount = { n: number; errors: number; ms: number; last: number }
@@ -88,6 +90,7 @@ declare module 'claude-code' {
     'session-dash': {
       tab: string
       skillSource: string
+      timelineView: string
       tick: number
       isRefreshing: boolean
       events: Shaped<DashEvent[]>

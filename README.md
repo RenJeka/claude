@@ -32,6 +32,7 @@
 Нова дія додається в словник, лише коли жодна з наявних не підходить.
 
 Приклади: `code-naming-audit`, `code-modules-refactor`, `frappe-form-layout-setup`, `frappe-change-report`, `youtrack-session-start`.
+| [session-dash](plugins/session-dash) | Панель «Сесія» поруч із чатом: скіли, MCP, агенти, плагіни й хуки, використання контексту і таймлайн подій поточної сесії. Вкладки, журнал запитів і стан кешу. `/dash` відкриває панель; `/dash текст` (і `/dash` через Remote Control) дає зведення в чат. |
 
 ## Встановлення
 
