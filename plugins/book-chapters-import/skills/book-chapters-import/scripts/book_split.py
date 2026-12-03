@@ -685,7 +685,21 @@ def cmd_split(book: Book, entries: list[Entry], out: Path, kinds: set[str], only
     if warnings:
         lines += ["", "## Попередження", ""] + [f"- {w}" for w in warnings]
     (out / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(json.dumps({"out": str(out), "files": report, "warnings": warnings}, ensure_ascii=False, indent=1))
+    archive = pack_zip(out)
+    print(json.dumps({"out": str(out), "zip": str(archive), "files": report, "warnings": warnings},
+                     ensure_ascii=False, indent=1))
+
+
+def pack_zip(out: Path) -> Path:
+    """`<тека>.zip` поруч з текою, з текою-обгорткою всередині: його імпортує застосунок («Книги»)."""
+    archive = out.parent / f"{out.name}.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(out.rglob("*")):
+            if f.is_file():
+                # PNG і JPEG уже стиснені — зберігаємо як є, текст — стискаємо
+                method = zipfile.ZIP_STORED if f.suffix.lower() in APP_IMAGE_EXT else zipfile.ZIP_DEFLATED
+                z.write(f, f"{out.name}/{f.relative_to(out).as_posix()}", compress_type=method)
+    return archive
 
 
 def cmd_check(out: Path) -> int:
@@ -716,6 +730,20 @@ def cmd_check(out: Path) -> int:
                 problems.append(f"{f.name}: немає рисунка {link}")
         if count_words(text) < 20:
             problems.append(f"{f.name}: майже порожній ({count_words(text)} слів)")
+    archive = out.parent / f"{out.name}.zip"
+    if not archive.is_file():
+        problems.append(f"немає архіву {archive.name} поруч з текою")
+    else:
+        with zipfile.ZipFile(archive) as z:
+            bad = z.testzip()
+            in_zip = {n.split("/", 1)[1] for n in z.namelist() if "/" in n}
+        on_disk = {f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()}
+        if bad:
+            problems.append(f"{archive.name}: пошкоджено {bad}")
+        if in_zip != on_disk:
+            problems.append(f"{archive.name}: не збігається з текою "
+                            f"(лише в теці: {len(on_disk - in_zip)}, лише в архіві: {len(in_zip - on_disk)}) "
+                            "— запусти split ще раз")
     print(json.dumps({"files": len(files), "problems": problems}, ensure_ascii=False, indent=1))
     return 1 if problems else 0
 
