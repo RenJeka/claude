@@ -1,11 +1,12 @@
-"""Ділить книгу EPUB на файли глав Markdown і теки рисунків.
+"""Ділить книгу EPUB або PDF на файли глав Markdown і теки рисунків, пакує в zip.
 
-Лише стандартна бібліотека Python; PyMuPDF (fitz), якщо є, перетворює
-SVG і GIF на PNG.
+EPUB — лише стандартна бібліотека Python; PyMuPDF, якщо є, перетворює SVG і GIF на PNG.
+PDF — потрібен PyMuPDF (`pip install pymupdf`): глави — за закладками PDF,
+рисунки — вирізаються зі сторінки за підписом «Figure N» / «Рис. N» або за картинкою.
 
-  python book_split.py list  BOOK.epub [--json]
-  python book_split.py split BOOK.epub --out DIR [--kinds chapter,part,appendix] [--only 6,21]
-  python book_split.py check DIR
+  python -P book_split.py list  BOOK.epub|BOOK.pdf [--json]
+  python -P book_split.py split BOOK.epub|BOOK.pdf --out DIR [--kinds chapter,part,appendix] [--only 6,21]
+  python -P book_split.py check DIR
 
 `list` друкує структуру книги з номерами (#); `split --only` приймає ці номери.
 """
@@ -19,6 +20,8 @@ import re
 import struct
 import sys
 import zipfile
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -240,6 +243,8 @@ def _number(kind: str, title: str, path: str) -> str | None:
         if m:
             n = m.group(1)
             return str(int(n)) if n.isdigit() else str(_roman(n.lower()) or n)
+        if path.isdigit():
+            return None  # PDF: «шлях» — номер сторінки, не номер глави
         m = re.search(r"(\d+)", posixpath.basename(path))
         return str(int(m.group(1))) if m else None
     if kind == "appendix":
@@ -259,15 +264,25 @@ def _roman(s: str) -> int | None:
     return total or None
 
 
-def flatten(nodes: list[TocNode]) -> list[tuple[str, TocNode]]:
-    """Записи змісту в порядку читання. У частину заходимо; у главу — ні (там розділи глави)."""
+def flatten(nodes: list[TocNode], seen: set[str] | None = None) -> list[tuple[str, TocNode]]:
+    """Записи змісту в порядку читання. У частину заходимо; у главу — ні (там розділи глави).
+
+    Розділ наприкінці книги, чиї підрозділи повторюють номери вже бачених глав
+    («Discussion Questions» → «Chapter 1: …»), — додаток, а не нові глави.
+    """
+    seen = set() if seen is None else seen
     out = []
     for n in nodes:
         kind = classify(n.title, n.path)
+        kids = [(classify(c.title, c.path), c) for c in n.children]
+        kid_numbers = {_number(k, c.title, c.path) for k, c in kids if k == "chapter"}
+        if kind == "other" and kid_numbers and kid_numbers <= seen:
+            kind = "appendix"
         out.append((kind, n))
-        child_kinds = {classify(c.title, c.path) for c in n.children}
-        if kind in ("part", "other", "skip") and child_kinds & {"chapter", "part", "appendix"}:
-            out.extend(flatten(n.children))
+        if kind == "chapter":
+            seen.add(_number(kind, n.title, n.path))
+        if kind in ("part", "other", "skip") and {k for k, _ in kids} & {"chapter", "part", "appendix"}:
+            out.extend(flatten(n.children, seen))
     return out
 
 
@@ -553,6 +568,7 @@ def _strip_label(title: str) -> str:
     t = re.sub(rf"^(chapter|глава|розділ|part|частина|appendix|додаток)\s+(\d+|{_ROMAN}|[A-ZА-Я])\b\s*[.:–—-]?\s*",
                "", title, flags=re.I)
     t = re.sub(r"^(\d+|[IVXLCDM]+)\s*[.:]\s+", "", t)
+    t = re.sub(r"^(appendix|додаток)\s*[.:–—-]\s*", "", t, flags=re.I)  # «Appendix: Leftovers»
     return t.strip() or title
 
 
@@ -588,47 +604,456 @@ def count_words(md: str) -> int:
     return len(re.findall(r"\w+(?:[-'’]\w+)*", md))
 
 
-def render(book: Book, entries: list[Entry], i: int):
-    parts = entry_slices(book, entries, i)
-    blocks, images = [], []
-    for path, html in parts:
-        p = _Md(path)
-        p.feed(html)
-        p.close()
-        base = len(images)
-        images.extend(p.images)
-        blocks.extend(re.sub(r"\x00IMG(\d+)\x00", lambda m: f"\x00IMG{int(m.group(1)) + base}\x00", b)
-                      for b in p.blocks)
-    return blocks, images
+@dataclass
+class ImgRef:
+    """Рисунок глави: [key] — для підрахунку повторів у книзі, [load] → (байти, розширення) або None."""
+    key: str
+    name: str
+    load: Callable[[], tuple[bytes, str] | None]
 
 
-def cmd_list(book: Book, entries: list[Entry], as_json: bool):
+class EpubSource:
+    def __init__(self, path: Path):
+        self.book = Book(path)
+        self.title = self.book.title
+        self.entries = build_entries(self.book)
+        self.notes: list[str] = []
+
+    def render(self, i: int) -> tuple[list[str], list[ImgRef]]:
+        book = self.book
+        blocks, paths = [], []
+        for path, html in entry_slices(book, self.entries, i):
+            p = _Md(path)
+            p.feed(html)
+            p.close()
+            base = len(paths)
+            paths.extend(p.images)
+            blocks.extend(re.sub(r"\x00IMG(\d+)\x00", lambda m: f"\x00IMG{int(m.group(1)) + base}\x00", b)
+                          for b in p.blocks)
+
+        def loader(src):
+            return lambda: (book.zip.read(src), posixpath.splitext(src)[1].lower()) if src in book.names else None
+
+        refs = [ImgRef(p, posixpath.splitext(posixpath.basename(p))[0], loader(p)) for p in paths]
+        return blocks, refs
+
+
+# ---------- PDF ----------
+
+MONO_FONT = re.compile(r"mono|courier|consol|menlo|inconsolata|sourcecode|source code|code", re.I)
+CAPTION = re.compile(r"^(figure|fig\.|рис\.|рисунок|малюнок|ілюстрація)\s*\d+([.\-–‐]\d+)*", re.I)
+BULLET = re.compile(r"^\s*[•●▪■◦‣·]\s*")
+SOFT_HYPHENS = ("‐", "­")
+# Поля сторінки, де живуть колонтитули: верх і низ, частка висоти.
+BAND_TOP, BAND_BOTTOM = 0.08, 0.91
+FIGURE_DPI = 150
+
+
+@dataclass
+class PLine:
+    y0: float
+    y1: float
+    x0: float
+    x1: float
+    text: str
+    size: float
+    mono: bool
+    italic: bool
+    block: int
+
+
+@dataclass
+class PImage:
+    rect: tuple[float, float, float, float]
+    xref: int
+
+
+class PdfSource:
+    """Книга PDF: глави — за закладками; текст — за шрифтами (розмір → заголовок, моноширинний → код)."""
+
+    def __init__(self, path: Path):
+        try:
+            import pymupdf
+        except ImportError:
+            try:
+                import fitz as pymupdf
+            except ImportError:
+                sys.exit("Для PDF потрібен PyMuPDF: pip install pymupdf (запуск — python -P, не -I).")
+        self.fz = pymupdf
+        self.doc = pymupdf.open(path)
+        title = (self.doc.metadata or {}).get("title") or path.stem
+        self.title = re.sub(r"\s*\((for|для)\s+[^)]*\)\s*$", "", title.strip(), flags=re.I)
+        self._lines: dict[int, list[PLine]] = {}
+        self._images: dict[int, list[PImage]] = {}
+        self._spans: dict[int, list[tuple[float, str]]] = {}
+        self.notes: list[str] = []
+        self._read_all()
+        self.entries = self._entries()
+
+    # --- читання сторінок і статистика книги ---
+
+    def _read_all(self):
+        sizes: Counter = Counter()
+        band: Counter = Counter()
+        xrefs: Counter = Counter()
+        self.vocab: set[str] = set()
+        raw: dict[int, list[PLine]] = {}
+        for pno, page in enumerate(self.doc):
+            h = page.rect.height
+            lines = []
+            page_spans: list[tuple[float, str]] = []
+            for b in page.get_text("dict")["blocks"]:
+                if b.get("type") != 0:
+                    continue
+                for ln in b["lines"]:
+                    spans = [s for s in ln["spans"] if s["text"].strip()]
+                    if not spans:
+                        continue
+                    size = max(s["size"] for s in spans)
+                    # верхні індекси (виноски) — дрібні цифри всередині рядка; пробіли-спани лишаються
+                    text = "".join(s["text"] for s in ln["spans"]
+                                   if not (s["size"] < size * 0.75 and s["text"].strip().isdigit()))
+                    spans = [s for s in spans if not (s["size"] < size * 0.75 and s["text"].strip().isdigit())]
+                    if not text.strip() or not spans:
+                        continue
+                    x0, y0, x1, y1 = ln["bbox"]
+                    mono = all(MONO_FONT.search(s["font"]) for s in spans)
+                    italic = all(("It" in s["font"] or "Italic" in s["font"] or s["flags"] & 2) for s in spans)
+                    lines.append(PLine(y0, y1, x0, x1, text, round(size, 1), mono, italic, b["number"]))
+                    for s in spans:
+                        sizes[round(s["size"], 1)] += len(s["text"])
+                        page_spans.append((s["size"], s["text"].strip()))
+                    self.vocab.update(w.lower() for w in re.findall(r"[^\W\d_]+", text))
+            self._spans[pno] = page_spans
+            # деякі PDF малюють номер пункту списку двічі: окремим рядком на тому самому місці
+            starts = {(round(ln.x0), round(ln.y0)): ln.text for ln in lines if len(ln.text.strip()) > 4}
+            lines = [ln for ln in lines
+                     if not (len(ln.text.strip()) <= 4
+                             and starts.get((round(ln.x0), round(ln.y0)), "").startswith(ln.text.strip()))]
+            raw[pno] = lines
+            seen = set()
+            for ln in lines:
+                if ln.y1 < h * BAND_TOP or ln.y0 > h * BAND_BOTTOM:
+                    key = _band_key(ln.text)
+                    if key not in seen:
+                        band[key] += 1
+                        seen.add(key)
+            imgs = []
+            for info in page.get_image_info(xrefs=True):
+                imgs.append(PImage(tuple(info["bbox"]), info.get("xref", 0)))
+            for x in {i.xref for i in imgs}:
+                xrefs[x] += 1
+            self._images[pno] = imgs
+        if sum(sizes.values()) < 200 * max(1, self.doc.page_count) * 0.3:
+            sys.exit("У PDF майже немає тексту — схоже на скан. Потрібне розпізнавання (OCR), "
+                     "наприклад `ocrmypdf книга.pdf книга-ocr.pdf`, потім — цей скрипт на новому файлі.")
+        self.body = sizes.most_common(1)[0][0] if sizes else 10.0
+        self.xref_uses = xrefs
+        for pno, lines in raw.items():
+            h = self.doc[pno].rect.height
+            keep = []
+            for ln in lines:
+                in_band = ln.y1 < h * BAND_TOP or ln.y0 > h * BAND_BOTTOM
+                if in_band and ln.size <= self.body * 1.05:
+                    key = _band_key(ln.text)
+                    if not key or band[key] >= 3 or "|" in ln.text or re.search(r"^\d+\s|\s\d+$", ln.text.strip()):
+                        continue  # колонтитул чи номер сторінки
+                keep.append(ln)
+            self._lines[pno] = keep
+
+    def _entries(self) -> list[Entry]:
+        root: list[TocNode] = []
+        stack: list[tuple[int, list[TocNode]]] = [(0, root)]
+        for item in self.doc.get_toc(simple=False):
+            level, title, page = item[0], item[1], item[2]
+            dest = item[3] if len(item) > 3 else {}
+            if page < 1:
+                continue
+            to = dest.get("to") if isinstance(dest, dict) else None
+            y = max(0.0, float(to.y)) if to is not None else 0.0
+            node = TocNode(_clean_ws(title), str(page), str(int(y)))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack[-1][1].append(node)
+            stack.append((level, node.children))
+        entries = []
+        for kind, node in flatten(root):
+            e = Entry(0, kind, node.title, node.path, node.frag)
+            e.spine_idx = int(node.path) - 1
+            e.offset = int(node.frag)
+            e.number = _number(kind, node.title, "")
+            entries.append(e)
+        entries.sort(key=lambda e: (e.spine_idx, e.offset))
+        self._relocate(entries)
+        entries.sort(key=lambda e: (e.spine_idx, e.offset))
+        letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        used = {e.number for e in entries if e.kind == "appendix" and e.number}
+        for i, e in enumerate(entries, 1):
+            e.seq = i
+            if e.kind == "appendix" and not e.number:
+                e.number = next(x for x in letters if x not in used)
+                used.add(e.number)
+        return entries
+
+    def _relocate(self, entries: list[Entry]):
+        """Закладки бувають хибні (кілька глав на одній сторінці, зсув на 10+ сторінок).
+
+        Сторінка закладки має містити назву великим шрифтом. Ні — шукаємо найближчу сторінку
+        після попередньої глави, де назва набрана великим шрифтом (і, якщо є, велика цифра номера).
+        Титульні сторінки до першої глави не чіпаємо.
+        """
+        first = next((k for k, e in enumerate(entries) if e.kind == "chapter"), None)
+        if first is None:
+            return
+        n = self.doc.page_count
+        big = [re.sub(r"[\W\d_]+", "", "".join(t for s, t in self._spans.get(p, []) if s >= self.body * 1.6).lower())
+               for p in range(n)]
+        nums = [{t for s, t in self._spans.get(p, []) if s >= self.body * 3} for p in range(n)]
+        prev = entries[first].spine_idx - 1
+        for e in entries[first:]:
+            t = _norm_title(e.title)
+            if len(t) < 4:
+                prev = max(prev, e.spine_idx)
+                continue
+            if e.spine_idx > prev and any(0 <= p < n and t in big[p] for p in (e.spine_idx, e.spine_idx + 1)):
+                prev = e.spine_idx
+                continue
+            cands = [p for p in range(prev + 1, n) if t in big[p]]
+            strong = [p for p in cands if e.number and e.number in nums[p]]
+            pool = strong or cands
+            if pool:
+                p = min(pool, key=lambda p: abs(p - e.spine_idx))
+                self.notes.append(f"закладка «{e.title}» вела на с. {e.spine_idx + 1}, глава починається на с. {p + 1}")
+                e.spine_idx, e.offset = p, 0
+            prev = max(prev, e.spine_idx)
+
+    # --- глава → блоки Markdown ---
+
+    def render(self, i: int) -> tuple[list[str], list[ImgRef]]:
+        e = self.entries[i]
+        nxt = self.entries[i + 1] if i + 1 < len(self.entries) else None
+        last_page = nxt.spine_idx if nxt else self.doc.page_count - 1
+        blocks: list[str] = []
+        refs: list[ImgRef] = []
+        state = {"before_body": True, "code": None}
+        for pno in range(e.spine_idx, last_page + 1):
+            top = e.offset - 3 if pno == e.spine_idx else -1
+            bottom = nxt.offset - 3 if (nxt and pno == nxt.spine_idx) else 1e9
+            if bottom <= 0:
+                break
+            lines = [ln for ln in self._lines[pno] if top <= ln.y0 < bottom]
+            figures = self._figures(pno, lines, top, bottom)
+            items = [(ln.y0, 0, ln) for ln in lines] + [(f[1], 1, f) for f in figures]
+            items.sort(key=lambda t: (t[0], t[1]))
+            self._emit(pno, items, blocks, refs, state)
+        self._close_code(blocks, state)
+        return blocks, refs
+
+    def _figures(self, pno, lines, top, bottom):
+        """Прямокутники рисунків сторінки: над підписом «Figure N» (чи під ним), інакше — картинки."""
+        page = self.doc[pno]
+        h, w = page.rect.height, page.rect.width
+        imgs = [im for im in self._images[pno] if top <= im.rect[1] < bottom]
+        drawings = None
+        found = []
+        captions = [ln for ln in lines if _is_caption(ln) and self._block_first(pno, ln)]
+        for cap in captions:
+            text_above = [ln.y1 for ln in lines if ln.y1 <= cap.y0 - 2 and not _is_caption(ln)]
+            y0 = max(text_above) + 2 if text_above else max(top, h * BAND_TOP)
+            region = (0, y0, w, cap.y0 - 1)
+            rect = self._graphics_in(pno, region, imgs, drawings)
+            if rect is None:  # підпис над рисунком
+                text_below = [ln.y0 for ln in lines if ln.y0 >= cap.y1 + 2 and ln.block != cap.block]
+                y1 = min(text_below) - 2 if text_below else min(bottom, h * BAND_BOTTOM)
+                rect = self._graphics_in(pno, (0, cap.y1 + 1, w, y1), imgs, drawings)
+            if rect is not None and rect[3] - rect[1] > 20:
+                found.append(rect)
+        for im in imgs:  # картинки без підпису
+            x0, y0, x1, y1 = im.rect
+            if any(_overlap(im.rect, r) for r in found):
+                continue
+            if min(x1 - x0, y1 - y0) * FIGURE_DPI / 72 < MIN_FIGURE_SIDE:
+                continue
+            if self.xref_uses.get(im.xref, 0) >= DECOR_MIN_USES:
+                continue
+            found.append(im.rect)
+        out = []
+        for k, rect in enumerate(found):
+            out.append((pno, rect[1], rect, f"p{pno + 1:03d}_{k + 1}"))
+        return out
+
+    def _graphics_in(self, pno, region, imgs, drawings):
+        rx0, ry0, rx1, ry1 = region
+        if ry1 - ry0 < 15:
+            return None
+        rects = [im.rect for im in imgs if im.rect[1] >= ry0 - 4 and im.rect[3] <= ry1 + 4]
+        if not rects:
+            for d in self.doc[pno].get_drawings():
+                r = d.get("rect")
+                if r is not None and r.y0 >= ry0 - 4 and r.y1 <= ry1 + 4 and (r.width > 2 or r.height > 2):
+                    rects.append((r.x0, r.y0, r.x1, r.y1))
+            # текст усередині рисунка (підписи блоків схеми) теж належить рисунку
+            if rects:
+                rects += [(ln.x0, ln.y0, ln.x1, ln.y1) for ln in self._lines[pno] if ln.y0 >= ry0 and ln.y1 <= ry1]
+        if not rects:
+            return None
+        x0 = max(rx0, min(r[0] for r in rects) - 4)
+        y0 = max(ry0, min(r[1] for r in rects) - 4)
+        x1 = min(rx1, max(r[2] for r in rects) + 4)
+        y1 = min(ry1, max(r[3] for r in rects) + 4)
+        return (x0, y0, x1, y1)
+
+    def _block_first(self, pno, ln) -> bool:
+        same = [x for x in self._lines[pno] if x.block == ln.block]
+        return bool(same) and same[0] is ln
+
+    def _figure_ref(self, pno, rect, name) -> ImgRef:
+        def load():
+            pix = self.doc[pno].get_pixmap(dpi=FIGURE_DPI, clip=self.fz.Rect(*rect), alpha=False)
+            return pix.tobytes("png"), ".png"
+        return ImgRef(f"fig:{name}", name, load)
+
+    def _emit(self, pno, items, blocks, refs, state):
+        para: list[PLine] = []
+        cur_block = None
+
+        def flush():
+            nonlocal para
+            if para:
+                self._paragraph(para, blocks, state)
+            para = []
+
+        for _, kind, item in items:
+            if kind == 1:
+                flush()
+                self._close_code(blocks, state)
+                _, _, rect, name = item
+                refs.append(self._figure_ref(pno, rect, name))
+                blocks.append(f"\x00IMG{len(refs) - 1}\x00")
+                continue
+            ln: PLine = item
+            if ln.mono:
+                flush()
+                state["code"] = state["code"] or []
+                state["code"].append(ln)
+                continue
+            self._close_code(blocks, state)
+            if ln.block != cur_block or BULLET.match(ln.text):
+                flush()
+                cur_block = ln.block
+            para.append(ln)
+        flush()
+
+    def _close_code(self, blocks, state):
+        code = state.get("code")
+        if not code:
+            return
+        left = min(c.x0 for c in code)
+        rows = []
+        for c in code:
+            indent = int(round((c.x0 - left) / max(c.size * 0.6, 1)))
+            rows.append(" " * indent + c.text.rstrip())
+        blocks.append("```\n" + "\n".join(rows) + "\n```")
+        state["code"] = None
+        state["before_body"] = False
+
+    def _paragraph(self, lines: list[PLine], blocks: list[str], state):
+        text = self._join(lines)
+        if not text:
+            return
+        size = max(ln.size for ln in lines)
+        ratio = size / self.body
+        if ratio >= 1.08 and len(text) < 200:
+            if state["before_body"]:
+                return  # мітка й назва глави на першій сторінці — вони вже в «#»
+            level = 3 if ratio >= 1.6 else 4 if ratio >= 1.3 else 5
+            blocks.append("#" * level + " " + text)
+            return
+        if size < self.body * 0.88 and re.match(r"^(\d+|\*)\s", text) and lines[0].y0 > 0:
+            return  # виноска внизу сторінки
+        state["before_body"] = False
+        if _is_caption(lines[0]):
+            blocks.append(f"*{text}*")
+            return
+        bullet = BULLET.match(text)
+        if bullet:
+            blocks.append("- " + text[bullet.end():])
+            return
+        # абзац, розірваний сторінкою: попередній без крапки, цей — з малої літери
+        if (blocks and blocks[-1][:1].isalpha() and not re.search(r"[.!?:;\"”)]$", blocks[-1])
+                and text[:1].islower()):
+            blocks[-1] = blocks[-1] + " " + text
+            return
+        blocks.append(text)
+
+    def _join(self, lines: list[PLine]) -> str:
+        out = ""
+        for ln in lines:
+            t = _clean_ws(ln.text)
+            if not out:
+                out = t
+                continue
+            if out.endswith(SOFT_HYPHENS):
+                out = out[:-1] + t
+            elif out.endswith("-") and t[:1].islower():
+                head = re.search(r"([^\W\d_]+)-$", out)
+                tail = re.match(r"[^\W\d_]+", t)
+                if head and tail and (head.group(1) + tail.group(0)).lower() in self.vocab:
+                    out = out[:-1] + t  # перенос слова
+                else:
+                    out = out + t  # справжній дефіс: «self-denigrating»
+            else:
+                out = out + " " + t
+        return out.strip()
+
+
+def _is_caption(ln: PLine) -> bool:
+    """«Figure 4-1. Назва» чи курсивом; але не абзац «Figure 10-2 illustrates…»."""
+    m = CAPTION.match(ln.text.strip())
+    if not m:
+        return False
+    return ln.italic or bool(re.match(r"\s*[.:–—-]", ln.text.strip()[m.end():]))
+
+
+def _band_key(text: str) -> str:
+    return re.sub(r"[\d\s|]+", " ", text).strip().lower()
+
+
+def _overlap(a, b) -> bool:
+    return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+
+def cmd_list(src, as_json: bool):
+    book, entries = src, src.entries
     rows = []
     for i, e in enumerate(entries):
-        blocks, images = render(book, entries, i)
+        blocks, images = src.render(i)
         words = count_words(_join_blocks([b for b in blocks if not b.startswith("\x00IMG")]))
         rows.append({"seq": e.seq, "kind": e.kind, "number": e.number, "title": e.title,
                      "words": words, "images": len(images), "file": e.path})
     if as_json:
-        print(json.dumps({"book": book.title, "entries": rows}, ensure_ascii=False, indent=1))
+        print(json.dumps({"book": book.title, "entries": rows, "notes": src.notes}, ensure_ascii=False, indent=1))
         return
     print(f"Книга: {book.title}\n")
     print(f"{'#':>3}  {'тип':<9} {'слів':>6} {'рис':>4}  назва")
     for r in rows:
         print(f"{r['seq']:>3}  {r['kind']:<9} {r['words']:>6} {r['images']:>4}  {r['title']}")
+    for note in src.notes:
+        print(f"! {note}")
 
 
-def cmd_split(book: Book, entries: list[Entry], out: Path, kinds: set[str], only: set[int] | None):
+def cmd_split(src, out: Path, kinds: set[str], only: set[int] | None):
+    book, entries = src, src.entries
     out.mkdir(parents=True, exist_ok=True)
     uses: dict[str, int] = {}
     rendered = {}
     for i in range(len(entries)):
-        blocks, images = render(book, entries, i)
+        blocks, images = src.render(i)
         rendered[i] = (blocks, images)
-        for p in set(images):
-            uses[p] = uses.get(p, 0) + 1
+        for key in {r.key for r in images}:
+            uses[key] = uses.get(key, 0) + 1
 
-    report, warnings = [], []
+    report, warnings = [], list(src.notes)
     for i, e in enumerate(entries):
         chosen = (e.seq in only) if only is not None else (e.kind in kinds)
         if not chosen:
@@ -645,19 +1070,21 @@ def cmd_split(book: Book, entries: list[Entry], out: Path, kinds: set[str], only
                 break
         links: dict[int, str] = {}
         n_img = 0
-        for k, src in enumerate(images):
-            if src not in book.names or uses.get(src, 0) >= DECOR_MIN_USES:
+        for k, ref in enumerate(images):
+            if uses.get(ref.key, 0) >= DECOR_MIN_USES:
                 continue
-            data = book.zip.read(src)
+            loaded = ref.load()
+            if loaded is None:
+                continue
+            data, ext = loaded
             size = image_size(data)
             if size and max(size) < MIN_FIGURE_SIDE:
                 continue
-            ext = posixpath.splitext(src)[1].lower()
             data, ext, warn = to_app_format(data, ext)
             if warn:
-                warnings.append(f"{stem}: {posixpath.basename(src)} — {warn}")
+                warnings.append(f"{stem}: {ref.name} — {warn}")
             n_img += 1
-            name = f"{n_img:02d}_{_safe(posixpath.splitext(posixpath.basename(src))[0], 60).replace(' ', '_')}{ext}"
+            name = f"{n_img:02d}_{_safe(ref.name, 60).replace(' ', '_')}{ext}"
             target = out / "images" / img_dir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -754,10 +1181,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("list")
-    pl.add_argument("epub", type=Path)
+    pl.add_argument("book", type=Path)
     pl.add_argument("--json", action="store_true")
     ps = sub.add_parser("split")
-    ps.add_argument("epub", type=Path)
+    ps.add_argument("book", type=Path)
     ps.add_argument("--out", type=Path, required=True)
     ps.add_argument("--kinds", default=",".join(DEFAULT_KINDS),
                     help=f"типи записів через кому з {', '.join(KINDS)}")
@@ -769,21 +1196,24 @@ def main(argv=None):
     if args.cmd == "check":
         sys.exit(cmd_check(args.out))
 
-    if args.epub.suffix.lower() != ".epub":
-        sys.exit("Підтримується лише EPUB. PDF — пізніше.")
-    book = Book(args.epub)
-    entries = build_entries(book)
-    if not entries:
-        sys.exit("Зміст книги порожній або не знайдено — глави не визначити.")
+    suffix = args.book.suffix.lower()
+    if suffix == ".epub":
+        src = EpubSource(args.book)
+    elif suffix == ".pdf":
+        src = PdfSource(args.book)
+    else:
+        sys.exit("Підтримуються EPUB і PDF.")
+    if not src.entries:
+        sys.exit("Зміст книги (закладки PDF чи зміст EPUB) порожній — глави не визначити.")
     if args.cmd == "list":
-        cmd_list(book, entries, args.json)
+        cmd_list(src, args.json)
     else:
         kinds = {k.strip() for k in args.kinds.split(",") if k.strip()}
         bad = kinds - set(KINDS)
         if bad:
             sys.exit(f"Невідомі типи: {', '.join(sorted(bad))}")
         only = {int(x) for x in args.only.split(",")} if args.only else None
-        cmd_split(book, entries, args.out, kinds, only)
+        cmd_split(src, args.out, kinds, only)
 
 
 if __name__ == "__main__":
