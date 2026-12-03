@@ -644,9 +644,15 @@ MONO_FONT = re.compile(r"mono|courier|consol|menlo|inconsolata|sourcecode|source
 CAPTION = re.compile(r"^(figure|fig\.|рис\.|рисунок|малюнок|ілюстрація)\s*\d+([.\-–‐]\d+)*", re.I)
 BULLET = re.compile(r"^\s*[•●▪■◦‣·]\s*")
 SOFT_HYPHENS = ("‐", "­")
+SENTENCE_END = re.compile(r"[.!?:;\"”’)…]$")
 # Поля сторінки, де живуть колонтитули: верх і низ, частка висоти.
 BAND_TOP, BAND_BOTTOM = 0.08, 0.91
 FIGURE_DPI = 150
+# Сторінки відповідей до вправ і кросворди (Head First): назва великим шрифтом чи колонтитул.
+ANSWER_TITLE = re.compile(r"\b(solutions?|crossword)\b", re.I)
+ANSWER_BAND = re.compile(r"^\W*(\w+\s+){0,2}solutions?\W*$", re.I)
+CLUSTER_GAP = 8            # pt: частини рисунка, ближчі за це, — один рисунок
+MIN_CLUSTER_SHARE = 0.04   # частка площі сторінки: менше — значок, а не рисунок
 
 
 @dataclass
@@ -660,6 +666,10 @@ class PLine:
     mono: bool
     italic: bool
     block: int
+    style: tuple = ("", 0.0)
+    # text — основний текст; heading — заголовок; small — дрібний підпис (таблиця, мітка схеми);
+    # note — рукописна примітка чи декоративний напис; mono — код; band — колонтитул
+    kind: str = "text"
 
 
 @dataclass
@@ -668,8 +678,12 @@ class PImage:
     xref: int
 
 
+def _family(font: str) -> str:
+    return re.split(r"[-,]", re.sub(r"^[A-Z]{6}\+", "", font))[0]
+
+
 class PdfSource:
-    """Книга PDF: глави — за закладками; текст — за шрифтами (розмір → заголовок, моноширинний → код)."""
+    """Книга PDF: глави — за закладками; текст — за стилями шрифтів книги; рисунки — вирізками сторінки."""
 
     def __init__(self, path: Path):
         try:
@@ -686,6 +700,8 @@ class PdfSource:
         self._lines: dict[int, list[PLine]] = {}
         self._images: dict[int, list[PImage]] = {}
         self._spans: dict[int, list[tuple[float, str]]] = {}
+        self._band_text: dict[int, list[str]] = {}
+        self._drawings: dict[int, list] = {}
         self.notes: list[str] = []
         self._read_all()
         self.entries = self._entries()
@@ -719,7 +735,9 @@ class PdfSource:
                     x0, y0, x1, y1 = ln["bbox"]
                     mono = all(MONO_FONT.search(s["font"]) for s in spans)
                     italic = all(("It" in s["font"] or "Italic" in s["font"] or s["flags"] & 2) for s in spans)
-                    lines.append(PLine(y0, y1, x0, x1, text, round(size, 1), mono, italic, b["number"]))
+                    dom = max(spans, key=lambda s: len(s["text"].strip()))
+                    style = (_family(dom["font"]), round(dom["size"] * 2) / 2)
+                    lines.append(PLine(y0, y1, x0, x1, text, round(size, 1), mono, italic, b["number"], style))
                     for s in spans:
                         sizes[round(s["size"], 1)] += len(s["text"])
                         page_spans.append((s["size"], s["text"].strip()))
@@ -732,8 +750,10 @@ class PdfSource:
                              and starts.get((round(ln.x0), round(ln.y0)), "").startswith(ln.text.strip()))]
             raw[pno] = lines
             seen = set()
+            self._band_text[pno] = []
             for ln in lines:
                 if ln.y1 < h * BAND_TOP or ln.y0 > h * BAND_BOTTOM:
+                    self._band_text[pno].append(_clean_ws(ln.text))
                     key = _band_key(ln.text)
                     if key not in seen:
                         band[key] += 1
@@ -749,10 +769,13 @@ class PdfSource:
                      "наприклад `ocrmypdf книга.pdf книга-ocr.pdf`, потім — цей скрипт на новому файлі.")
         self.body = sizes.most_common(1)[0][0] if sizes else 10.0
         self.xref_uses = xrefs
+        self._classify_styles(raw)
         for pno, lines in raw.items():
             h = self.doc[pno].rect.height
             keep = []
             for ln in lines:
+                if ln.kind == "band":
+                    continue
                 in_band = ln.y1 < h * BAND_TOP or ln.y0 > h * BAND_BOTTOM
                 if in_band and ln.size <= self.body * 1.05:
                     key = _band_key(ln.text)
@@ -760,6 +783,79 @@ class PdfSource:
                         continue  # колонтитул чи номер сторінки
                 keep.append(ln)
             self._lines[pno] = keep
+
+    def _classify_styles(self, raw: dict[int, list[PLine]]):
+        """Роль кожного стилю (шрифт + розмір) — за тим, як він поводиться в усій книзі.
+
+        Основний текст — довгі рядки розміром близько основного. Заголовок — більший шрифт,
+        що стоїть на лівому полі тексту чи по центру. Більший шрифт деінде — рукописні примітки,
+        написи на схемах, декор: у текст не йдуть. Дрібніший без довгих рядків — таблиці й мітки:
+        у текст, якщо не лежать на рисунку.
+        """
+        st: dict[tuple, dict] = {}
+
+        def in_band(pno, ln):
+            h = self.doc[pno].rect.height
+            return ln.y1 < h * BAND_TOP or ln.y0 > h * BAND_BOTTOM
+
+        for pno, lines in raw.items():
+            w = self.doc[pno].rect.width
+            for ln in lines:
+                s = st.setdefault(ln.style, {"chars": 0, "lines": 0, "w": 0.0, "band": 0, "aligned": 0, "mono": 0})
+                s["chars"] += len(ln.text.strip())
+                s["lines"] += 1
+                s["w"] += (ln.x1 - ln.x0) / w
+                s["band"] += in_band(pno, ln)
+                s["mono"] += ln.mono
+        main = max(st, key=lambda k: st[k]["chars"])
+        # поля тексту окремо для парних і непарних сторінок (дзеркальна верстка)
+        cols = {}
+        for parity in (0, 1):
+            x0s = [round(ln.x0) for p, ls in raw.items() if p % 2 == parity for ln in ls
+                   if ln.style == main and not in_band(p, ln)]
+            x1s = sorted(ln.x1 for p, ls in raw.items() if p % 2 == parity for ln in ls
+                         if ln.style == main and not in_band(p, ln))
+            if x0s:
+                cols[parity] = (Counter(x0s).most_common(1)[0][0], x1s[int(len(x1s) * 0.95)])
+        for parity in (0, 1):
+            cols.setdefault(parity, cols.get(1 - parity, (72.0, 432.0)))
+        self._cols = cols
+        for pno, lines in raw.items():
+            for ln in lines:
+                if not in_band(pno, ln) and self._aligned(pno, ln):
+                    st[ln.style]["aligned"] += 1
+        kinds = {}
+        for key, s in st.items():
+            ratio = key[1] / self.body
+            cpl = s["chars"] / s["lines"]
+            avg_w = s["w"] / s["lines"]
+            if s["lines"] >= 5 and s["band"] >= 0.7 * s["lines"]:
+                kinds[key] = "band"
+            elif s["mono"] >= 0.5 * s["lines"]:
+                kinds[key] = "mono" if 0.7 <= ratio <= 1.25 else "small"
+            elif key == main or (0.8 <= ratio <= 1.2 and (cpl >= 35 or avg_w >= 0.4)) or (ratio <= 1.35 and cpl >= 50):
+                kinds[key] = "text"
+            elif ratio >= 1.08:
+                kinds[key] = "heading" if s["aligned"] >= 0.6 * s["lines"] else "note"
+            else:
+                kinds[key] = "small"
+        self.style_kinds = kinds
+        for lines in raw.values():
+            for ln in lines:
+                ln.kind = kinds[ln.style]
+                if ln.kind == "band":
+                    continue
+                if ln.mono:  # моноширинний: код, якщо розміром як текст; дрібний — мітка
+                    ln.kind = "mono" if 0.7 <= ln.style[1] / self.body <= 1.25 else "small"
+                elif ln.kind == "mono":
+                    ln.kind = "small"
+
+    def _aligned(self, pno, ln) -> bool:
+        """Рядок на лівому полі тексту чи по центру колонки."""
+        left, right = self._cols[pno % 2]
+        if abs(ln.x0 - left) <= 6:
+            return True
+        return abs((ln.x0 + ln.x1) / 2 - (left + right) / 2) <= 12 and ln.x1 - ln.x0 < 0.9 * (right - left)
 
     def _entries(self) -> list[Entry]:
         root: list[TocNode] = []
@@ -829,6 +925,13 @@ class PdfSource:
 
     # --- глава → блоки Markdown ---
 
+    def _answer_page(self, pno) -> bool:
+        """Сторінка відповідей до вправ чи кросворд: дублює вправу, для слухання — шум."""
+        if any(ANSWER_BAND.match(t) for t in self._band_text.get(pno, [])):
+            return True
+        return any(ln.size >= self.body * 1.6 and len(ln.text.split()) <= 5 and ANSWER_TITLE.search(ln.text)
+                   for ln in self._lines[pno])
+
     def render(self, i: int) -> tuple[list[str], list[ImgRef]]:
         e = self.entries[i]
         nxt = self.entries[i + 1] if i + 1 < len(self.entries) else None
@@ -836,21 +939,50 @@ class PdfSource:
         blocks: list[str] = []
         refs: list[ImgRef] = []
         state = {"before_body": True, "code": None}
+        skipped = 0
         for pno in range(e.spine_idx, last_page + 1):
             top = e.offset - 3 if pno == e.spine_idx else -1
             bottom = nxt.offset - 3 if (nxt and pno == nxt.spine_idx) else 1e9
             if bottom <= 0:
                 break
+            if pno != e.spine_idx and self._answer_page(pno):
+                skipped += 1
+                continue
             lines = [ln for ln in self._lines[pno] if top <= ln.y0 < bottom]
-            figures = self._figures(pno, lines, top, bottom)
-            items = [(ln.y0, 0, ln) for ln in lines] + [(f[1], 1, f) for f in figures]
+            figures, taken = self._figures(pno, lines, top, bottom)
+            items = [(self._order_key(pno, ln, lines), 0, ln) for ln in lines if id(ln) not in taken]
+            items += [((0, f[1]), 1, f) for f in figures]
             items.sort(key=lambda t: (t[0], t[1]))
             self._emit(pno, items, blocks, refs, state)
         self._close_code(blocks, state)
+        if skipped:
+            self.notes.append(f"«{e.title}»: пропущено сторінок відповідей і кросвордів — {skipped}")
+        blocks = [b for k, b in enumerate(blocks) if not (k and b.startswith("#") and b == blocks[k - 1])]
         return blocks, refs
 
+    def _order_key(self, pno, ln, lines):
+        """Бічна колонка (врізка праворуч від основного тексту) — після основного тексту сторінки."""
+        mid = self.doc[pno].rect.width / 2
+        if ln.kind not in ("text", "heading") or ln.x0 < mid - 10:
+            return (0, ln.y0)
+        same = [x for x in lines if x.block == ln.block]
+        b0, b1, bx = min(x.y0 for x in same), max(x.y1 for x in same), min(x.x0 for x in same)
+        beside = any(x.kind in ("text", "mono") and x.x0 < mid - 10 and x.x1 <= bx + 2 and x.y0 < b1 and x.y1 > b0
+                     for x in lines)
+        return (1, ln.y0) if beside else (0, ln.y0)
+
+    def _page_drawings(self, pno):
+        if pno not in self._drawings:
+            self._drawings[pno] = self.doc[pno].get_drawings()
+        return self._drawings[pno]
+
     def _figures(self, pno, lines, top, bottom):
-        """Прямокутники рисунків сторінки: над підписом «Figure N» (чи під ним), інакше — картинки."""
+        """Рисунки сторінки й рядки, що належать їм (у текст не йдуть).
+
+        1) Підпис «Figure N»: рисунок — графіка над підписом (чи під ним).
+        2) Без підпису: картинки, векторна графіка й примітки, що лежать поруч, — один рисунок;
+           дрібні значки й оформлення (повторюється в книзі) — ні.
+        """
         page = self.doc[pno]
         h, w = page.rect.height, page.rect.width
         imgs = [im for im in self._images[pno] if top <= im.rect[1] < bottom]
@@ -867,20 +999,68 @@ class PdfSource:
                 y1 = min(text_below) - 2 if text_below else min(bottom, h * BAND_BOTTOM)
                 rect = self._graphics_in(pno, (0, cap.y1 + 1, w, y1), imgs, drawings)
             if rect is not None and rect[3] - rect[1] > 20:
-                found.append(rect)
-        for im in imgs:  # картинки без підпису
-            x0, y0, x1, y1 = im.rect
-            if any(_overlap(im.rect, r) for r in found):
-                continue
-            if min(x1 - x0, y1 - y0) * FIGURE_DPI / 72 < MIN_FIGURE_SIDE:
-                continue
-            if self.xref_uses.get(im.xref, 0) >= DECOR_MIN_USES:
-                continue
-            found.append(im.rect)
+                found.append((rect, [], "png"))
+        captioned = [f[0] for f in found]
+        taken: set[int] = set()
+        for bbox, members in self._clusters(pno, lines, imgs, captioned, top, bottom):
+            inside = [ln for ln in lines if _center_in(ln, bbox)]
+            img_rects = [r for r, k in members if k == "img"]
+            blanks = []
+            for ln in inside:
+                lr = (ln.x0, ln.y0, ln.x1, ln.y1)
+                if ln.kind in ("small", "mono", "note") or (ln.kind == "heading" and not self._aligned(pno, ln)):
+                    taken.add(id(ln))
+                elif ln.kind == "text" and len(ln.text.strip()) < 40 and any(_contains(r, lr) for r in img_rects):
+                    taken.add(id(ln))  # короткий напис поверх картинки
+                elif not _is_caption(ln):
+                    blanks.append(lr)  # текст уже в абзацах: на рисунку — прибрати
+            found.append((bbox, blanks, "jpg" if img_rects else "png"))
         out = []
-        for k, rect in enumerate(found):
-            out.append((pno, rect[1], rect, f"p{pno + 1:03d}_{k + 1}"))
-        return out
+        for k, (rect, blanks, fmt) in enumerate(found):
+            out.append((pno, rect[1], rect, f"p{pno + 1:03d}_{k + 1}", blanks, fmt))
+        return out, taken
+
+    def _clusters(self, pno, lines, imgs, captioned, top, bottom):
+        """Рисунки без підпису: групи близьких картинок, векторної графіки й приміток."""
+        page = self.doc[pno]
+        h, w = page.rect.height, page.rect.width
+        area = w * h
+        members = []
+        for im in imgs:
+            if any(_overlap(im.rect, r) for r in captioned):
+                continue
+            # значок, що повторюється в книзі, сам рисунком не є, але рамку рисунка поруч розширює
+            members.append((im.rect, "thin" if self.xref_uses.get(im.xref, 0) >= DECOR_MIN_USES else "img"))
+        boxed = [(x.x0, x.y0, x.x1, x.y1) for x in lines if x.kind != "note"]
+        for d in self._page_drawings(pno):
+            r = d.get("rect")
+            if r is None:
+                continue  # пряма лінія має нульову ширину чи висоту — це теж графіка
+            rr = (r.x0, r.y0, r.x1, r.y1)
+            if not (top <= r.y0 < bottom) or r.y1 < h * BAND_TOP or r.y0 > h * BAND_BOTTOM:
+                continue
+            if r.width * r.height > 0.6 * area or any(_overlap(rr, c) for c in captioned):
+                continue
+            items = d.get("items") or []
+            simple = len(items) == 1 and items[0][0] in ("re", "qu")
+            # рамка врізки, клітинка чи смуга заголовка таблиці — оформлення, не рисунок
+            if simple and (r.width >= 0.45 * w or any(_contains(rr, b) for b in boxed)):
+                continue
+            members.append((rr, "thin" if min(r.width, r.height) < 2 else "draw"))
+        for ln in lines:  # примітки й мітки схем тягнуться до графіки поруч; код — ні
+            if ln.kind in ("note", "small"):
+                members.append(((ln.x0, ln.y0, ln.x1, ln.y1), ln.kind))
+        groups = [(b, ms) for b, ms in _merge_rects(members, CLUSTER_GAP) if {k for _, k in ms} & {"img", "draw"}]
+        # части однієї схеми (дерево й дужка з приміткою поруч) — один рисунок
+        merged = _merge_rects([(b, ms) for b, ms in groups], CLUSTER_GAP * 4)
+        for bbox, parts in merged:
+            ms = [m for _, part in parts for m in part]
+            big_img = any(k == "img" and min(r[2] - r[0], r[3] - r[1]) * FIGURE_DPI / 72 >= MIN_FIGURE_SIDE
+                          for r, k in ms)
+            if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) < MIN_CLUSTER_SHARE * area and not big_img:
+                continue
+            x0, y0, x1, y1 = bbox
+            yield (max(0, x0 - 4), max(0, y0 - 4, top), min(w, x1 + 4), min(h, y1 + 4, bottom)), ms
 
     def _graphics_in(self, pno, region, imgs, drawings):
         rx0, ry0, rx1, ry1 = region
@@ -888,7 +1068,7 @@ class PdfSource:
             return None
         rects = [im.rect for im in imgs if im.rect[1] >= ry0 - 4 and im.rect[3] <= ry1 + 4]
         if not rects:
-            for d in self.doc[pno].get_drawings():
+            for d in self._page_drawings(pno):
                 r = d.get("rect")
                 if r is not None and r.y0 >= ry0 - 4 and r.y1 <= ry1 + 4 and (r.width > 2 or r.height > 2):
                     rects.append((r.x0, r.y0, r.x1, r.y1))
@@ -907,9 +1087,16 @@ class PdfSource:
         same = [x for x in self._lines[pno] if x.block == ln.block]
         return bool(same) and same[0] is ln
 
-    def _figure_ref(self, pno, rect, name) -> ImgRef:
+    def _figure_ref(self, pno, rect, name, blanks=(), fmt="png") -> ImgRef:
         def load():
             pix = self.doc[pno].get_pixmap(dpi=FIGURE_DPI, clip=self.fz.Rect(*rect), alpha=False)
+            k = FIGURE_DPI / 72
+            for b in blanks:
+                ir = self.fz.IRect(int(b[0] * k) - 1, int(b[1] * k) - 1, int(b[2] * k) + 2, int(b[3] * k) + 2) & pix.irect
+                if not ir.is_empty:
+                    pix.set_rect(ir, (255, 255, 255))
+            if fmt == "jpg":
+                return pix.tobytes("jpg", jpg_quality=85), ".jpg"
             return pix.tobytes("png"), ".png"
         return ImgRef(f"fig:{name}", name, load)
 
@@ -927,18 +1114,21 @@ class PdfSource:
             if kind == 1:
                 flush()
                 self._close_code(blocks, state)
-                _, _, rect, name = item
-                refs.append(self._figure_ref(pno, rect, name))
+                _, _, rect, name, blanks, fmt = item
+                refs.append(self._figure_ref(pno, rect, name, blanks, fmt))
                 blocks.append(f"\x00IMG{len(refs) - 1}\x00")
                 continue
             ln: PLine = item
-            if ln.mono:
+            if ln.kind in ("note", "band"):
+                continue  # примітка без рисунка поруч — у текст не йде
+            if ln.kind == "mono":
                 flush()
                 state["code"] = state["code"] or []
                 state["code"].append(ln)
                 continue
             self._close_code(blocks, state)
-            if ln.block != cur_block or BULLET.match(ln.text):
+            if (ln.block != cur_block or BULLET.match(ln.text)
+                    or (para and (para[-1].kind == "heading") != (ln.kind == "heading"))):
                 flush()
                 cur_block = ln.block
             para.append(ln)
@@ -961,14 +1151,14 @@ class PdfSource:
         text = self._join(lines)
         if not text:
             return
-        size = max(ln.size for ln in lines)
-        ratio = size / self.body
-        if ratio >= 1.08 and len(text) < 200:
+        ratio = max(ln.style[1] for ln in lines) / self.body
+        if lines[0].kind == "heading" and len(text) < 200:
             if state["before_body"]:
                 return  # мітка й назва глави на першій сторінці — вони вже в «#»
             level = 3 if ratio >= 1.6 else 4 if ratio >= 1.3 else 5
             blocks.append("#" * level + " " + text)
             return
+        size = max(ln.size for ln in lines)
         if size < self.body * 0.88 and re.match(r"^(\d+|\*)\s", text) and lines[0].y0 > 0:
             return  # виноска внизу сторінки
         state["before_body"] = False
@@ -979,10 +1169,16 @@ class PdfSource:
         if bullet:
             blocks.append("- " + text[bullet.end():])
             return
-        # абзац, розірваний сторінкою: попередній без крапки, цей — з малої літери
-        if (blocks and blocks[-1][:1].isalpha() and not re.search(r"[.!?:;\"”)]$", blocks[-1])
-                and text[:1].islower()):
-            blocks[-1] = blocks[-1] + " " + text
+        # абзац, розірваний сторінкою чи блоком верстки: попередній не закінчив речення
+        # і цей іде з малої літери, або попередній — довгий рядок (не мітка й не термін)
+        # рисунок посеред речення (зверху наступної сторінки) — абзац склеюється, рисунок іде після нього
+        k = len(blocks) - 1
+        while k >= 0 and blocks[k].startswith("\x00IMG") and text[:1].islower():
+            k -= 1
+        prev = blocks[k] if k >= 0 else ""
+        if (prev[:1].isalpha() and not SENTENCE_END.search(prev)
+                and (text[:1].islower() or (len(prev) >= 60 and k == len(blocks) - 1))):
+            blocks[k] = prev + " " + text
             return
         blocks.append(text)
 
@@ -1021,6 +1217,39 @@ def _band_key(text: str) -> str:
 
 def _overlap(a, b) -> bool:
     return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+
+def _contains(outer, inner, pad: float = 2) -> bool:
+    return (inner[0] >= outer[0] - pad and inner[1] >= outer[1] - pad
+            and inner[2] <= outer[2] + pad and inner[3] <= outer[3] + pad)
+
+
+def _center_in(ln: PLine, r) -> bool:
+    cx, cy = (ln.x0 + ln.x1) / 2, (ln.y0 + ln.y1) / 2
+    return r[0] <= cx <= r[2] and r[1] <= cy <= r[3]
+
+
+def _merge_rects(members, gap: float):
+    """Групи прямокутників, що лежать ближче за gap один до одного: [(рамка, члени)]."""
+    groups = [[(r, k)] for r, k in members]
+    boxes = [tuple(r) for r, _ in members]
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i < len(boxes):
+            j = i + 1
+            while j < len(boxes):
+                a, b = boxes[i], boxes[j]
+                if not (a[2] + gap < b[0] or b[2] + gap < a[0] or a[3] + gap < b[1] or b[3] + gap < a[1]):
+                    boxes[i] = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+                    groups[i] += groups.pop(j)
+                    boxes.pop(j)
+                    changed = True
+                else:
+                    j += 1
+            i += 1
+    return list(zip(boxes, groups))
 
 
 def cmd_list(src, as_json: bool):
