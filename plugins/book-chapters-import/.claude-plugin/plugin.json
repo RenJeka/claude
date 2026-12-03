@@ -1,0 +1,7 @@
+{
+  "name": "book-chapters-import",
+  "version": "0.1.0",
+  "author": { "name": "RenJeka" },
+  "license": "MIT",
+  "description": "Книга EPUB → файл Markdown на кожну главу, частину й додаток і теки рисунків глав: готово до імпорту в TextToSpeach для переказу й озвучення"
+}

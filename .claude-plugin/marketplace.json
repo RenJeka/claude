@@ -26,6 +26,11 @@
       "name": "repo-docs-audit",
       "source": "./plugins/repo-docs-audit",
       "description": "Аудит документації будь-якого репозиторію за профілем проєкту: звіт, план порціями, правки після «так»"
+    },
+    {
+      "name": "book-chapters-import",
+      "source": "./plugins/book-chapters-import",
+      "description": "Книга EPUB → файли глав Markdown і рисунки кожної глави, готові до імпорту в TextToSpeach"
     }
   ]
 }
