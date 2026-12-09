@@ -50,10 +50,11 @@ export async function collect($: EngineInterface): Promise<DashSnap> {
   const problems: string[] = []
   const at = await $.clock.now()
 
-  const [model, sessionId, cwd, version, repo, surfaces, usage, tools, commands, agents, hooksRaw, pluginsRaw] =
+  const [model, sessionId, title, cwd, version, repo, surfaces, usage, tools, commands, agents, hooksRaw, pluginsRaw] =
     await Promise.all([
       safe(problems, 'model', () => $.session.model(), '—'),
       safe(problems, 'id', () => $.session.id(), '—'),
+      safe<string | undefined>(problems, 'title', () => sessionTitle($), undefined),
       safe(problems, 'cwd', () => $.session.cwd(), '—'),
       safe(problems, 'version', async () => (await $.session.version()).version, '—'),
       safe(problems, 'repo', async () => {
@@ -88,6 +89,7 @@ export async function collect($: EngineInterface): Promise<DashSnap> {
     at,
     model,
     sessionId,
+    title,
     cwd,
     version,
     repo,
@@ -189,4 +191,68 @@ export async function backfill($: EngineInterface, stats: DashStats): Promise<Da
   }
   next.backfilled = calls
   return next
+}
+
+// ── The session's name and its first prompt ─────────────────────────────────
+
+/** The last value of `"<field>":"…"` in `text`, unescaped; undefined if none. */
+const lastField = (text: string, field: string): string | undefined => {
+  const re = new RegExp(`"${field}":"((?:[^"\\\\]|\\\\.)*)"`, 'g')
+  let last: string | undefined
+  for (const m of text.matchAll(re)) last = m[1]
+  if (last === undefined) return undefined
+  try {
+    const value = JSON.parse(`"${last}"`) as unknown
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const TAIL = 512 * 1024
+const HEAD = 4 * 1024 * 1024
+
+/**
+ * The name the session goes by, as its transcript records it: the one given
+ * it (`custom-title`), else the one generated for it (`ai-title`). The engine
+ * offers no read of it, so the transcript's end is read, then its start.
+ */
+export async function sessionTitle($: EngineInterface): Promise<string | undefined> {
+  const { transcriptPath } = await $.session.info()
+  if (!transcriptPath) return undefined
+  const { size } = await $.fs.stat(transcriptPath)
+  const pick = (text: string) => lastField(text, 'customTitle') ?? lastField(text, 'aiTitle')
+  const tail = await $.fs.read(transcriptPath, { offset: Math.max(0, size - TAIL), length: TAIL })
+  const fromTail = typeof tail === 'string' ? pick(tail) : undefined
+  if (fromTail !== undefined || size <= TAIL) return fromTail
+  const head = await $.fs.read(transcriptPath, { offset: 0, length: Math.min(size, HEAD) })
+  return typeof head === 'string' ? pick(head) : undefined
+}
+
+/** `<command-name>/x</command-name>…<command-args>y</command-args>` → `/x y`. */
+const commandLine = (text: string): string | undefined => {
+  const name = /<command-name>([^<]*)<\/command-name>/.exec(text)?.[1]
+  if (name === undefined) return undefined
+  const args = /<command-args>([^<]*)<\/command-args>/.exec(text)?.[1] ?? ''
+  return `${name.startsWith('/') ? name : `/${name}`} ${args}`.trim()
+}
+
+/**
+ * The first thing the person asked in this session, as the transcript holds
+ * it: the first user message with text of its own, not a tool's result, an
+ * engine note or a command's output.
+ */
+export async function firstPrompt($: EngineInterface): Promise<{ text: string } | undefined> {
+  for (const m of await $.session.messages()) {
+    if (m.role !== 'user' || (m.toolResults ?? []).length > 0) continue
+    const text = m.text.trim()
+    if (text === '' || text.startsWith('Caveat:') || text.startsWith('<local-command') || text.startsWith('<system-reminder')) continue
+    if (text.startsWith('<command-')) {
+      const line = commandLine(text)
+      if (line !== undefined) return { text: line }
+      continue
+    }
+    return { text: text.length > 4000 ? `${text.slice(0, 3999)}…` : text }
+  }
+  return undefined
 }

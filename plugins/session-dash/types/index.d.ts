@@ -39,6 +39,18 @@ export type DashAgentRun = {
   at: number
   ms?: number
   status: string
+  /** The task it was given, as the Agent call wrote it (clipped). */
+  prompt?: string
+  /** Its final report, or what it wrote before it failed or stopped (clipped). */
+  report?: string
+  /** The model it ran on. */
+  model?: string
+  /** Who provides the agent type: a plugin's name, or `engine`. */
+  provider?: string
+  /** The agent that spawned it; absent for the main conversation. */
+  parentId?: string
+  /** What SendMessage addresses it by, when it has a name. */
+  name?: string
 }
 
 export type DashStats = {
@@ -53,12 +65,16 @@ export type DashStats = {
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }
   loadedAt: number
   backfilled: number
+  /** The session's first prompt from the person: what the session is about. */
+  first?: { text: string; at?: number }
 }
 
 export type DashSnap = {
   at: number
   model: string
   sessionId: string
+  /** The name the session goes by: the one given it, else the generated one. */
+  title?: string
   cwd: string
   version: string
   repo: string | null
@@ -91,6 +107,8 @@ declare module 'claude-code' {
       tab: string
       skillSource: string
       timelineView: string
+      aboutOpen: boolean
+      agentOpen: string
       tick: number
       isRefreshing: boolean
       events: Shaped<DashEvent[]>

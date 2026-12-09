@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { DashEvent, DashKind, DashStats } from '../types'
-import { backfill, collect, emptyStats } from './collect'
+import { backfill, collect, emptyStats, firstPrompt } from './collect'
 import { clip, fmtUsd, mcpServerOf, mcpToolOf } from './format'
 import { Agents, Context, Header, Mcp, Overview, Plugins, Skills, Timeline, cacheText, textReport } from './views'
 import type { Acts, Data, UI } from './views'
@@ -15,6 +15,8 @@ const MAX_EVENTS = 1500
 const tab = atom({ plugin: 'session-dash', key: 'tab' } as const, 'overview')
 const skillSource = atom({ plugin: 'session-dash', key: 'skillSource' } as const, 'all')
 const timelineView = atom({ plugin: 'session-dash', key: 'timelineView' } as const, 'journal')
+const aboutOpen = atom({ plugin: 'session-dash', key: 'aboutOpen' } as const, false)
+const agentOpen = atom({ plugin: 'session-dash', key: 'agentOpen' } as const, '')
 const tick = atom({ plugin: 'session-dash', key: 'tick' } as const, 0)
 const isRefreshing = atom({ plugin: 'session-dash', key: 'isRefreshing' } as const, false)
 const events = atom({ plugin: 'session-dash', key: 'events' } as const, [], { shape: 'events-1' })
@@ -34,11 +36,60 @@ const bump = (map: DashStats['tools'], name: string, ms: number, isError: boolea
   return { ...map, [name]: { n: t.n + 1, errors: t.errors + (isError ? 1 : 0), ms: t.ms + ms, last: at } }
 }
 
+const DONE = new Set(['completed', 'failed', 'killed'])
+/** How much of an agent's prompt and report is kept. */
+const AGENT_TEXT = 4000
+/** Text cut to `AGENT_TEXT`, its line breaks kept. */
+const cut = (text: string): string => (text.length > AGENT_TEXT ? `${text.slice(0, AGENT_TEXT - 1)}…` : text.trim())
+
+/**
+ * Brings the agent runs in line with what the engine lists. A forked skill
+ * (`/code-review` run in the background) is an agent with no `agent.spawn`,
+ * so the list is the only place it shows; a run once seen stays listed after
+ * the engine drops it, with how long it took.
+ */
+const syncAgents = async ($: EngineInterface) => {
+  const [live, now] = await Promise.all([$.agent.list(), $.clock.now()])
+  if (live.length === 0) return
+  await update($, stats, s => {
+    const runs = [...s.agents]
+    let changed = false
+    for (const a of live) {
+      const i = runs.findIndex(r => r.id === a.id)
+      if (i === -1) {
+        runs.push({
+          id: a.id,
+          type: a.type || 'fork',
+          description: a.description,
+          at: now,
+          status: a.status,
+          parentId: a.parentId,
+          name: a.name,
+        })
+        changed = true
+        continue
+      }
+      const r = runs[i]
+      if (r !== undefined && (r.status !== a.status || (r.name === undefined && a.name !== undefined))) {
+        runs[i] = {
+          ...r,
+          status: a.status,
+          name: r.name ?? a.name,
+          ms: r.ms ?? (DONE.has(a.status) && r.at > 0 ? now - r.at : undefined),
+        }
+        changed = true
+      }
+    }
+    return changed ? { ...s, agents: runs.slice(-200) } : s
+  })
+}
+
 const refresh = async ($: EngineInterface) => {
   await update($, isRefreshing, () => true)
   try {
     const s = await collect($)
     await update($, snap, () => s)
+    await syncAgents($)
   } finally {
     await update($, isRefreshing, () => false)
   }
@@ -116,7 +167,20 @@ export const register: Register = on => {
       await update($, stats, () => fresh)
       await push($, { at: now, kind: 'session', label: 'Дашборд підключено', detail: `до цього викликів: ${fresh.backfilled}` })
     }
-    $.clock.every(15_000, () => void update($, tick, n => n + 1))
+    // The session's first prompt, from the transcript, before any new one
+    // could take its place; once found it is kept.
+    if ((await read($, stats)).first === undefined) {
+      try {
+        const first = await firstPrompt($)
+        if (first !== undefined) await update($, stats, s => (s.first !== undefined ? s : { ...s, first }))
+      } catch {
+        // No transcript yet: the first prompt.submit fills it.
+      }
+    }
+    $.clock.every(15_000, () => {
+      void update($, tick, n => n + 1)
+      void syncAgents($).catch(() => undefined)
+    })
     later($, () => refresh($))
     autoOpen($)
     return result
@@ -157,7 +221,11 @@ export const register: Register = on => {
     if (e.isMeta !== true) {
       const at = await $.clock.now()
       const label = e.command !== undefined ? `/${e.command.name} ${e.command.args}`.trim() : e.text
-      await update($, stats, s => ({ ...s, prompts: s.prompts + 1 }))
+      await update($, stats, s => ({
+        ...s,
+        prompts: s.prompts + 1,
+        first: s.first ?? { text: label.length > 4000 ? `${label.slice(0, 3999)}…` : label, at },
+      }))
       await push($, { at, kind: 'prompt', label: clip(label, 90), detail: clip(e.text, 300) })
       await followTimeline($)
     }
@@ -220,6 +288,45 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
+  // A run's end, forked skills included: its status and how long it took.
+  // Observes only: what `next` answers is delivered as it was.
+  on('agent.report', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const now = await $.clock.now()
+      const status = e.status === 'stopped' ? 'killed' : e.status
+      await update($, stats, s => {
+        const i = s.agents.findIndex(a => a.id === e.agentId)
+        const runs = [...s.agents]
+        if (i === -1) {
+          runs.push({
+            id: e.agentId,
+            type: e.subagentType || 'fork',
+            description: '',
+            at: now,
+            status,
+            report: cut(e.text),
+            provider: e.provider?.plugin,
+            parentId: e.parentAgentId,
+          })
+        } else {
+          const r = runs[i]
+          if (r !== undefined)
+            runs[i] = {
+              ...r,
+              status,
+              report: e.text !== '' ? cut(e.text) : r.report,
+              ms: r.ms ?? (r.at > 0 ? now - r.at : undefined),
+            }
+        }
+        return { ...s, agents: runs.slice(-200) }
+      })
+    } catch {
+      // The report goes on whatever happens here.
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
   on('agent.spawn', async ($, e, next) => {
     const result = await next(e)
     try {
@@ -230,7 +337,18 @@ export const register: Register = on => {
           ...s,
           agents: [
             ...s.agents.filter(a => a.id !== id),
-            { id, type: e.subagentType || 'general-purpose', description: e.description, at, status: 'running' },
+            {
+              id,
+              type: e.subagentType || 'general-purpose',
+              description: e.description,
+              at,
+              status: 'running',
+              prompt: cut(e.prompt),
+              model: result.model,
+              provider: e.provider?.plugin,
+              parentId: e.parentAgentId,
+              name: e.name,
+            },
           ].slice(-200),
         }))
       }
@@ -250,7 +368,14 @@ export const register: Register = on => {
         await update($, stats, s => ({
           ...s,
           agents: s.agents.map(a =>
-            a.id === id ? { ...a, ms: e.durationMs, status: e.isAborted ? 'killed' : 'completed' } : a,
+            a.id === id
+              ? {
+                  ...a,
+                  ms: e.durationMs,
+                  status: e.isAborted ? 'killed' : 'completed',
+                  report: a.report ?? (e.answer !== '' ? cut(e.answer) : undefined),
+                }
+              : a,
           ),
         }))
         await push($, {
@@ -367,10 +492,12 @@ export const register: Register = on => {
       Svg: 'Svg' in table ? table.Svg : undefined,
     }
     await read($, tick)
-    const [current, source, view, busy, list, st, s, now] = await Promise.all([
+    const [current, source, view, about, openAgent, busy, list, st, s, now] = await Promise.all([
       read($, tab),
       read($, skillSource),
       read($, timelineView),
+      read($, aboutOpen),
+      read($, agentOpen),
       read($, isRefreshing),
       read($, events),
       read($, stats),
@@ -385,12 +512,16 @@ export const register: Register = on => {
       cols: e.props.bodyColumns,
       skillSource: source,
       timelineView: view,
+      aboutOpen: about,
+      agentOpen: openAgent,
       surface: e.surface,
     }
     const acts: Acts = {
       setTab: id => void update($, tab, () => id).then(() => followTimeline($)),
       setSkillSource: src => void update($, skillSource, () => src),
       setTimelineView: v => void update($, timelineView, () => v).then(() => followTimeline($)),
+      toggleAbout: () => void update($, aboutOpen, open => !open),
+      toggleAgent: id => void update($, agentOpen, cur => (cur === id ? '' : id)),
       refresh: () => void refresh($),
     }
     const { Box, Text } = ui
@@ -403,14 +534,14 @@ export const register: Register = on => {
           : current === 'mcp'
             ? Mcp(ui, d)
             : current === 'agents'
-              ? Agents(ui, d)
+              ? Agents(ui, d, acts)
               : current === 'plugins'
                 ? Plugins(ui, d)
                 : current === 'context'
                   ? Context(ui, d)
                   : current === 'timeline'
                     ? Timeline(ui, d, acts)
-                    : Overview(ui, d)
+                    : Overview(ui, d, acts)
     } catch (err) {
       body = (
         <Text color="error">

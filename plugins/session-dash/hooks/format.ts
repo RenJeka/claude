@@ -136,3 +136,11 @@ export const mcpToolOf = (tool: string): string => {
   const cut = rest.indexOf('__')
   return cut === -1 ? rest : rest.slice(cut + 2)
 }
+
+/** Ukrainian plural: `plural(2, 'запит', 'запити', 'запитів')` → `2 запити`. */
+export const plural = (n: number, one: string, few: string, many: string): string => {
+  const a = Math.abs(n) % 100
+  const b = a % 10
+  const word = a >= 11 && a <= 14 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many
+  return `${n} ${word}`
+}
