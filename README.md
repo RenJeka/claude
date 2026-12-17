@@ -38,27 +38,93 @@
 
 ## Встановлення
 
-У терміналі, в сесії Claude Code:
+Будь-який плагін звідси ставиться однаково, `<плагін>` — назва з таблиці вище (наприклад, `session-dash`).
+
+У сесії Claude Code (CLI):
 
 ```
-/plugin install session-dash --marketplace RenJeka/claude
+/plugin install <плагін> --marketplace RenJeka/claude
 ```
 
 Далі `y`, щоб додати маркетплейс, і Enter для області user (усі ваші сесії).
 
-Зі звичайного терміналу (shell):
+Зі звичайного терміналу (PowerShell, bash):
 
 ```
-claude plugin install session-dash --marketplace RenJeka/claude
+claude plugin install <плагін> --marketplace RenJeka/claude
 ```
 
 У десктоп-застосунку Claude, де `/plugin` не працює: натисніть + біля поля вводу → Plugins → Add marketplace, введіть `RenJeka/claude`, потім Add plugin.
+
+На новому комп'ютері (наприклад, домашньому) нічого більше не потрібно: плагін бере все з GitHub, налаштувань переносити не треба.
 
 ## Оновлення
 
 ```
 claude plugin marketplace update renjeka
-claude plugin update session-dash@renjeka
+claude plugin update <плагін>@renjeka
 ```
 
-Після цього в уже відкритій сесії виконайте `/reload-plugins`.
+Перша команда підтягує з GitHub свіжий каталог, друга ставить нову версію плагіна. Після цього в уже відкритій сесії виконайте `/reload-plugins` (або перезапустіть сесію).
+
+## Яка версія стоїть
+
+```
+claude plugin list
+```
+
+У рядку `<плагін>@renjeka` — `Version` (встановлена версія) і `Read from` (звідки плагін читається). Остання версія на GitHub — поле `version` у `plugins/<плагін>/.claude-plugin/plugin.json`; історія версій — теги `<плагін>--v<версія>` і коміти:
+
+```
+git log --oneline -- plugins/<плагін>
+```
+
+## Вимкнути або видалити
+
+```
+claude plugin disable <плагін>@renjeka
+claude plugin enable <плагін>@renjeka
+claude plugin uninstall <плагін>@renjeka
+```
+
+## Розробка й випуск версії
+
+Цей репозиторій — єдина основна копія. На комп'ютері розробки маркетплейс підключено не з GitHub, а з локальної теки репозиторію, тому зміни видно одразу, без відправки:
+
+```
+claude plugin marketplace add <тека репозиторію>
+claude plugin install <плагін>@renjeka
+```
+
+Після правки файлів — `/reload-plugins` у сесії. Перевірити, звідки читається плагін: `claude plugin marketplace list` (у `renjeka` має бути `Source: Folder (...)`).
+
+Перед випуском:
+
+```
+claude plugin validate plugins/<плагін>
+claude plugin test plugins/<плагін>
+```
+
+Перша перевіряє маніфест і код так, як їх читає Claude Code; друга запускає тести мода (`tests/*.test.tsx`; є лише в модів).
+
+Випуск версії:
+
+1. Підняти `version` у `plugins/<плагін>/.claude-plugin/plugin.json` (`0.6.0` → `0.7.0` для нових можливостей, `0.6.1` для виправлень).
+2. Перевірити зміни на ключі, внутрішні адреси й чужі дані — репозиторій публічний.
+3. Закомітити й відправити:
+
+   ```
+   git add plugins/<плагін>
+   git commit -m "<плагін> 0.7.0: що змінилось"
+   git pull --rebase origin main
+   git push origin main
+   ```
+
+   `git pull --rebase` потрібен, бо в репозиторій пишуть і інші сесії: свій коміт стає поверх їхніх.
+4. Позначити версію тегом і відправити його:
+
+   ```
+   claude plugin tag plugins/<плагін> --push
+   ```
+
+   Команда сама перевіряє, що версія в `plugin.json` і в маркетплейсі збігаються, і створює тег `<плагін>--v<версія>`.
